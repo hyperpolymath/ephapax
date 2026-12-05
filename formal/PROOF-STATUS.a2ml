@@ -25,7 +25,7 @@ legacy-preservation = "refuted-as-stated"
 step-pop-disjoint-from-type-l1 = "refuted-as-stated; Counterexample_StepPop.v"
 preservation-l1 = "refuted-as-stated in Linear instance; Counterexample_PreservationL1.v"
 preservation-l2 = "no unconditional theorem declared; see Counterexample_L2.v and Counterexample_L2_nested.v"
-mathesis-grade = "not-claimed; current witnesses are Coq, not Grade 3 Agda receipts"
+mathesis-grade = "not-claimed; current witnesses are Coq, not PWG-3 Agda receipts"
 proof-policy = "hyperpolymath/mathesis/estate-mathematical-architecture; hyperpolymath/standards/3-practice/PROOF-POLICY.adoc"
 
 # ============================================================================

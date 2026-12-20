@@ -397,6 +397,13 @@ lemmas; it is not a full L2 preservation theorem.
 |Exact nested-lambda witness only. Its conditions distinguish this gap
 from the fresh-region case; it is not full L2 preservation.
 
+|Populated-store ClosedCex (M0.04a) |checked locally
+|Coq 8.20.1 and Rocq 9.2, no-False gate 453/453 (2026-12-20)
+|`+formal/regress/PopulatedStoreCex.v+`: `+populated_store_counterexample+`
+|Two valid initial reads, both freed by one historical step,
+with the residual expression untypable. `+populated_location_loss+` also proves loss of location validity for arbitrary contents and heap suffix. No source reachability or v2 soundness claim.
+Theory, ungraded; Agda correspondence pending.
+
 |Sound replacement for unrestricted L1 preservation |open
 |—
 |`+PROOF-NEEDS.adoc+`; no replacement theorem is yet stated

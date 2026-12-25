@@ -404,6 +404,11 @@ from the fresh-region case; it is not full L2 preservation.
 with the residual expression untypable. `+populated_location_loss+` also proves loss of location validity for arbitrary contents and heap suffix. No source reachability or v2 soundness claim.
 Theory, ungraded; Agda correspondence pending.
 
+|L1 preservation fails at each modality separately, Affine included |checked locally
+|Coq 8.18.0, all 24 modules; no-False gate 465/465, scanner self-tests 29/29 (2026-12-25)
+|`+formal/regress/AffinePreservationCex.v+`: `+preservation_l1_at_false+`, `+preservation_l1_affine_false+`
+|Same witness and step as the Linear refutation; the post-state is untypable in every modality (`+wit2_post_untypable_any+`). Controls: the post-state types while `+rv+` is live, and popping a different region preserves typing. Historical L1 judgment only; no replacement theorem. Theory, ungraded; no Agda source.
+
 |Sound replacement for unrestricted L1 preservation |open
 |—
 |`+PROOF-NEEDS.adoc+`; no replacement theorem is yet stated

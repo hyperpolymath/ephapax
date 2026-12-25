@@ -72,8 +72,9 @@ The statement is a `+Prop+`, not a theorem; never state it as proved.
 |L1 |*Current universal statement false as stated; retired* |`+Counterexample_StepPop.v+`
 refutes `+step_pop_disjoint_from_type_l1_stmt+`; `+Counterexample_PreservationL1.v+`
 refutes the modality-polymorphic `+preservation_l1_stmt+` via its Linear
-instance (the pre-state witness types in both modes). It does not by itself
-refute a separate Affine-only theorem. The existing
+instance (the pre-state witness types in both modes). The Linear witness alone does not
+refute an Affine-only theorem; `+regress/AffinePreservationCex.v+` refutes
+the statement at each modality separately (`+preservation_l1_at_false+`). The existing
 `+bad_input_untypable_l1+` only rejects the original legacy witness; it does
 not establish L1 preservation.
 |L2 |*No unconditional theorem established* |`+preservation_l2+` is not

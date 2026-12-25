@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: MPL-2.0
+// Owner: Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+// Conformance test: a region whose body is a let-bound String.new@r
+// followed by String.len (issue #348).
+// Expected: type-checks, compiles to a valid wasm module, main returns 2.
+
+module region_string_len
+
+fn main(): I32 = region r {
+    let s = String.new@r("hi") in String.len(s)
+}

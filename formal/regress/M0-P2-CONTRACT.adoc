@@ -42,6 +42,7 @@ The P2 witnesses already reside in the current _CoqProject. Preserve them unchan
 |M0.01 |Counterexample.v: preservation_false |No unowned region exit invalidating sibling |M3
 |M0.02 |Counterexample_StepPop.v |No exit invalidating required live region |M3
 |M0.03 |Counterexample_PreservationL1.v |Preserve retained location across sibling evaluation |M3
+|M0.03a |regress/AffinePreservationCex.v |Same as M0.03 at each fixed modality (Affine included), with live-region controls |M3
 |M0.04 |regress/SurveyFamilies.v: ClosedCex |Closed-context counterexample rejected or preserved |M3
 |M0.04a |regress/PopulatedStoreCex.v |Same as M0.04 with two valid initial reads, both freed by historical step |M3
 |M0.05 |Counterexample_RegionShrink.v |Distinct runtime instances; no unrestricted shrink claim |M2

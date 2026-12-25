@@ -106,15 +106,15 @@ Definition wit_keep : expr :=
   EStringConcat (ELoc 0 rv) (ESnd (EPair (ERegion rw (EI32 0)) (EVar 0))).
 
 Lemma control_no_pop_types : forall m,
-  has_type_l1 m [rw; rv] wit2_G wit_keep (TString rv) [rv]
+  has_type_l1 m (rw :: rv :: nil) wit2_G wit_keep (TString rv) [rv]
     (ctx_mark_used wit2_G 0).
 Proof.
   intro m.
   unfold wit_keep.
-  eapply T_StringConcat_L1 with (R1 := [rw; rv]).
+  eapply T_StringConcat_L1 with (R1 := (rw :: rv :: nil)).
   - apply T_Loc_L1. simpl; auto.
   - eapply T_Snd_L1 with (T1 := TBase TI32).
-    + eapply T_Pair_L1 with (R1 := remove_first_L1 rw [rw; rv]).
+    + eapply T_Pair_L1 with (R1 := remove_first_L1 rw (rw :: rv :: nil)).
       * eapply T_Region_Active_L1.
         -- simpl; auto.
         -- simpl. intro Hin. exact Hin.
@@ -125,11 +125,11 @@ Proof.
 Qed.
 
 Lemma control_no_pop_steps : forall mu,
-  step (mu, [rw; rv], wit_keep) (mem_free_region mu rw, [rv], wit2_post).
+  step (mu, (rw :: rv :: nil), wit_keep) (mem_free_region mu rw, [rv], wit2_post).
 Proof.
   intro mu.
   unfold wit_keep, wit2_post.
-  replace ([rv] : region_env) with (remove_first rw [rw; rv]).
+  replace ([rv] : region_env) with (remove_first rw (rw :: rv :: nil)).
   2: { simpl. destruct (string_dec rw rw); [reflexivity | congruence]. }
   apply S_StringConcat_Step2; [constructor|].
   apply S_Snd_Step.
@@ -141,8 +141,8 @@ Proof.
 Qed.
 
 Lemma control_no_pop_preserved : forall m mu,
-  step (mu, [rw; rv], wit_keep) (mem_free_region mu rw, [rv], wit2_post) /\
-  has_type_l1 m [rw; rv] wit2_G wit_keep (TString rv) [rv]
+  step (mu, (rw :: rv :: nil), wit_keep) (mem_free_region mu rw, [rv], wit2_post) /\
+  has_type_l1 m (rw :: rv :: nil) wit2_G wit_keep (TString rv) [rv]
     (ctx_mark_used wit2_G 0) /\
   has_type_l1 m [rv] wit2_G wit2_post (TString rv) [rv]
     (ctx_mark_used wit2_G 0).

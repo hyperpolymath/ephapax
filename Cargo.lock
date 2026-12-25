@@ -801,6 +801,7 @@ dependencies = [
  "ephapax-wasm",
  "tempfile",
  "thiserror 2.0.18",
+ "wasmparser 0.221.3",
 ]
 
 [[package]]

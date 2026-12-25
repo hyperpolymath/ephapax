@@ -18,6 +18,7 @@
 #
 # Paths are repo-root-relative, one per line, '#' comments allowed.
 conformance/valid/ffi_basic.eph
+conformance/valid/region_string_len.eph
 examples/pattern_matching.eph
 stdlib/ALib.eph
 stdlib/Argv.eph

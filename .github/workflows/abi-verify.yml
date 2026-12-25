@@ -25,6 +25,7 @@ on:
       - 'src/abi/**'
       - 'src/formal/**'
       - 'idris2/**'
+      - 'scripts/check-affine-totality.sh'
       - '.github/workflows/abi-verify.yml'
   push:
     branches: [main]
@@ -32,6 +33,7 @@ on:
       - 'src/abi/**'
       - 'src/formal/**'
       - 'idris2/**'
+      - 'scripts/check-affine-totality.sh'
 
 permissions:
   contents: read
@@ -101,6 +103,31 @@ jobs:
           #     -femit-bin=libephapax_tokbuf.so
           #   LD_LIBRARY_PATH=. ./build/exec/ephapax-parse-tests
           # and the zig side is unit-gated by ffi-seams.yml.
-          # (ephapax-affine.ipkg is NOT gated here: it depends on the
-          # external `proven` package — see PROOF-NEEDS.md.)
+          # (ephapax-affine.ipkg is not built here: it depends on the
+          # external `proven` package. The idris2-affine-totality job
+          # below builds it.)
           idris2 --build ephapax-parse-tests.ipkg
+
+  idris2-affine-totality:
+    name: Idris2 affine front end totality (Main.idr, issue 380)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: snazzybucket/idris2:latest  # estate-standard Idris2 image
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      # Ephapax.Proven imports Proven.SafeString.Escape. The gate script
+      # installs that module and its two imports from this checkout.
+      - name: Checkout hyperpolymath/proven (pinned)
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: hyperpolymath/proven
+          ref: 57afe21c99f7ac7ba7ad01d07ec8dcfacdac5f71
+          path: _proven
+
+      - name: Totality gate (static checks, controls, build)
+        # $PWD, not github.workspace: in a container job the latter is the
+        # path on the host.
+        run: PROVEN_SRC="$PWD/_proven" sh scripts/check-affine-totality.sh

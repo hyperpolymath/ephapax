@@ -19,7 +19,18 @@ import Ephapax.Parse.Util as PUtil
 import Ephapax.Affine.Typecheck as TC
 import Ephapax.Affine.Emit
 
-%default partial
+-- Totality (issue #380). This module is total by default. Every pure
+-- definition below (usage, normalizeArgs, parseMode, the set* helpers,
+-- parseFlags, parseArgs) and the three error printers (handleParseErr,
+-- handleDecodeErr, handleLexErr) is checked total.
+--
+-- No definition is `partial`. Five definitions are `covering`: every
+-- input is handled, but termination is not checked, because each one
+-- reaches a callee that is itself `covering` (the retained markers
+-- recorded in ROADMAP.adoc). Each carries a comment naming that callee.
+-- `scripts/check-affine-totality.sh` fails if this list changes.
+
+%default total
 
 usage : String
 usage = unlines [
@@ -100,10 +111,21 @@ handleLexErr : LexError -> IO (Maybe Module)
 handleLexErr err =
   putStrLn ("Lex error: " ++ show err) >> pure (the (Maybe Module) Nothing)
 
+-- covering, not total: `Decode.fromSExpr` is covering (decodeExpr recurses
+-- through `traverse` over sub-lists, which the termination checker does
+-- not follow). A malformed S-expression is a `Left`, printed by
+-- handleDecodeErr; no input makes this crash.
+covering
 handleSexpr : SExpr.SExpr -> IO (Maybe Module)
 handleSexpr sexpr =
   either handleDecodeErr (\m => pure (Just m)) (fromSExpr sexpr)
 
+-- covering, not total: `Parser.parseModuleTokens` and
+-- `parseModuleTokensWithStats` are covering (mutually recursive descent
+-- over a token buffer, not fuelled). A parse failure is a `Left`.
+-- Precondition: the token buffer library (libephapax_tokbuf) is loaded;
+-- the buffer is freed on both the success and the failure path.
+covering
 handleToks : Bool -> List Token -> IO (Maybe Module)
 handleToks prof toks = do
   let buf = newBuf (cast (Prelude.Types.List.length toks))
@@ -123,14 +145,22 @@ handleToks prof toks = do
       pure (the (Maybe Module) Nothing)
     Right m => pure (Just m)
 
+-- covering, not total: calls handleSexpr.
+covering
 parseSexprInput : String -> IO (Maybe Module)
 parseSexprInput input =
   either handleParseErr handleSexpr (SExpr.parse input)
 
+-- covering, not total: calls handleToks.
+covering
 parseConcreteInput : Bool -> String -> IO (Maybe Module)
 parseConcreteInput prof input =
   either handleLexErr (handleToks prof) (Ephapax.Parse.Lexer.lex input)
 
+-- covering, not total: calls parseSexprInput and parseConcreteInput, and
+-- `Emit.emitModule`, which is covering (`Decode.encode`). File read and
+-- write failures are `Left` values and are printed, not thrown.
+covering
 main : IO Builtin.Unit
 main = do
   args <- getArgs

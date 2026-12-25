@@ -189,6 +189,13 @@ all merged 2026-05-20): 80+ atomic functions provably total, zero
 14 `covering` markers retained, each for a documented Idris2 0.8.0
 SCT limit. No `%default partial` remains in `idris2/src/Ephapax/`.
 
+`idris2/src/Main.idr`, the entry module, is `%default total` as well
+(issue #380). Its pure helpers and error printers are checked total. Five
+definitions (`handleSexpr`, `handleToks`, `parseSexprInput`,
+`parseConcreteInput`, `main`) are `covering`, because they call the
+`covering` decoder, parser and encoder above; none is `partial`.
+`scripts/check-affine-totality.sh` gates this list.
+
 === Idris2 region-linearity layer (`src/formal/`)
 
 Separate Idris2 development proving structural properties of the

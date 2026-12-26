@@ -29,6 +29,7 @@ workflows:
     '.github/workflows/rust-ci.yml':
         - 'actions/checkout@v7.0.1'
         - 'dtolnay/rust-toolchain@v1'
+        - 'metadatastician/standards@be39f900665fb7c042c05d1165da018adc1860f4'
         - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
     '.github/workflows/scorecard.yml':
         - 'metadatastician/standards@be39f900665fb7c042c05d1165da018adc1860f4'

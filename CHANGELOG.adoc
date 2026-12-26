@@ -4,6 +4,28 @@ All notable changes to Ephapax are documented here.
 
 === https://github.com/hyperpolymath/ephapax/compare/v0.8.0...HEAD[Unreleased]
 
+==== The promise of `+let!+` follows the value, and `+drop+` erases (2026-12-26)
+
+Gate: `+src/ephapax-cli/tests/promise_and_erasure.rs+`.
+
+* *Breaking, soundness*: a value bound with `+let!+` (or a linear
+parameter) could be moved into a `+let+` and lost with no error, since
+`+860ec3a+` (2026-03-27). The promise now follows the value: such a
+program is `+PromiseLost+`, and a must-use value thrown away as a statement
+or as a borrowed temporary is `+PromiseDiscarded+`. A `+let+` of a value
+with no promise can still be dropped. No mechanised proof covers the rule.
+* *Erasure*: `+drop+` and `+String.concat+` overwrite the strings that they
+consume with zeros, and region exit overwrites everything that the region
+allocated. `+drop+` emitted no code for this before.
+`+ephapax-runtime+` does the same.
+* *Fixed*: a region that returns a heap value (a pair, a list, a closure)
+gave the memory of that value back for reuse. Its memory now goes to the
+enclosing region.
+* *Not covered*: string literals (they are in the wasm file), a value of a
+recursive type or a string consumed other than by `+drop+` or
+`+String.concat+` (erased by region exit only), memory outside every region
+that is not dropped, a program that traps, and the interpreter.
+
 ==== v2 plan rungs E0 + E1 in the Rust implementation (2026-11-09)
 
 * *E0, holes first* (gate `+src/ephapax-cli/tests/linearity_holes.rs+`):

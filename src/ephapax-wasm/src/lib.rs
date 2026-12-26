@@ -82,7 +82,12 @@ pub const STRING_SIZE: u32 = 8; // 2 x i32
 /// types of the other elements.
 const TUPLE_SLOT: i32 = 8;
 
-/// Region metadata size (bump_ptr + padding + region_sp + padding)
+/// Address of the first heap byte. Everything below it (the allocator
+/// state and the string literals) is never wiped: a literal is part of the
+/// program, and the next evaluation of the same expression reads it again.
+const HEAP_BASE_ADDR: i32 = 4;
+
+/// Region metadata size (bump_ptr + heap_base + region_sp + padding)
 pub const REGION_HEADER_SIZE: u32 = 16;
 
 /// Initial memory pages (64 KiB each)
@@ -1461,7 +1466,9 @@ impl Codegen {
 
         // 6: string_drop  (i32) -> ()
         func_sec.function(TYPE_I32_VOID);
-        code_sec.function(&self.gen_string_drop());
+        let (f, sites) = self.gen_string_drop();
+        code_sec.function(&f);
+        self.record_access_sites(self.fn_string_drop(), &sites);
 
         // 7: region_enter  () -> ()
         func_sec.function(TYPE_VOID_VOID);
@@ -1671,6 +1678,7 @@ impl Codegen {
         let heap_base = align_up(self.data_offset as u64, 8) as u32;
         let mut header = [0u8; 12];
         header[0..4].copy_from_slice(&heap_base.to_le_bytes());
+        header[HEAP_BASE_ADDR as usize..8].copy_from_slice(&heap_base.to_le_bytes());
         header[8..12].copy_from_slice(&(REGION_HEADER_SIZE - 4).to_le_bytes());
         data.active(0, &wasm_encoder::ConstExpr::i32_const(0), header);
 
@@ -1932,17 +1940,55 @@ impl Codegen {
         sites.push((carriers::FIELD_LEN, f.byte_len() as u32));
         f.instruction(&Instruction::I32Store(mem_arg(4)));
 
+        // Both operands are consumed, and their bytes are copied.
+        for handle in [0, 1] {
+            f.instruction(&Instruction::LocalGet(handle));
+            f.instruction(&Instruction::Call(self.fn_string_drop()));
+        }
+
         // return new_handle
         f.instruction(&Instruction::LocalGet(7));
         f.instruction(&Instruction::End);
         (f, sites)
     }
 
-    /// Drop a string handle (no-op in bump allocator)
-    fn gen_string_drop(&self) -> Function {
-        let mut f = Function::new(vec![]);
+    /// Drop a string: `(handle: i32) -> ()`. Overwrites its bytes with
+    /// zeros, then its header, so that no copy of a dropped secret stays in
+    /// memory. The memory itself is given back when the region exits.
+    fn gen_string_drop(&self) -> (Function, Vec<(u32, u32)>) {
+        // locals: 1 = ptr
+        let mut f = Function::new(vec![(1, ValType::I32)]);
+        let mut sites = Vec::new();
+
+        // The bytes of a literal are in the data section: leave them.
+        f.instruction(&Instruction::LocalGet(0));
+        sites.push((carriers::FIELD_PTR, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Load(mem_arg(0)));
+        f.instruction(&Instruction::LocalTee(1));
+        f.instruction(&Instruction::I32Const(HEAP_BASE_ADDR));
+        f.instruction(&Instruction::I32Load(mem_arg(0)));
+        f.instruction(&Instruction::I32GeU);
+        f.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+        // memory.fill(ptr, 0, len)
+        f.instruction(&Instruction::LocalGet(1));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::LocalGet(0));
+        sites.push((carriers::FIELD_LEN, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Load(mem_arg(4)));
+        f.instruction(&Instruction::MemoryFill(0));
         f.instruction(&Instruction::End);
-        f
+
+        // An empty string at address 0.
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        sites.push((carriers::FIELD_PTR, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Store(mem_arg(0)));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Const(0));
+        sites.push((carriers::FIELD_LEN, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Store(mem_arg(4)));
+        f.instruction(&Instruction::End);
+        (f, sites)
     }
 
     /// Enter a new region: save current bump pointer on the region stack.
@@ -1976,7 +2022,8 @@ impl Codegen {
         f
     }
 
-    /// Exit region: restore bump pointer from the region stack.
+    /// Exit region: overwrite everything that was allocated in it with
+    /// zeros, then restore the bump pointer from the region stack.
     fn gen_region_exit(&self) -> Function {
         // locals: 0 = sp (current region stack pointer)
         let mut f = Function::new(vec![(1, ValType::I32)]);
@@ -1985,6 +2032,17 @@ impl Codegen {
         f.instruction(&Instruction::I32Const(8));
         f.instruction(&Instruction::I32Load(mem_arg(0)));
         f.instruction(&Instruction::LocalSet(0)); // sp
+
+        // memory.fill(mem[sp], 0, mem[0] - mem[sp])
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem_arg(0)));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::I32Load(mem_arg(0)));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::I32Load(mem_arg(0)));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::MemoryFill(0));
 
         // mem[0] = mem[sp]  (restore bump_ptr)
         f.instruction(&Instruction::I32Const(0)); // address = 0
@@ -2309,7 +2367,12 @@ impl Codegen {
                         self.locals.mark_consumed(idx);
                     }
                 }
-                func.instruction(&Instruction::Drop);
+                match self.ty_of(inner).cloned() {
+                    Some(ty) => self.wipe_value(func, &ty),
+                    None => {
+                        func.instruction(&Instruction::Drop);
+                    }
+                }
                 func.instruction(&Instruction::I32Const(0)); // Unit
             }
             ExprKind::Copy(inner) => self.compile_copy(func, inner),
@@ -3500,10 +3563,105 @@ impl Codegen {
         func.instruction(&Instruction::End);
     }
 
+    /// A region gives its memory back, wiped, when it exits. When the
+    /// result is a pointer to a heap cell (a pair, a list, a closure), that
+    /// cell can be in this memory, so the memory goes to the enclosing
+    /// region instead, which wipes it when it exits.
     fn compile_region(&mut self, func: &mut Function, body: &Expr) {
         func.instruction(&Instruction::Call(self.fn_region_enter()));
         self.compile_expr(func, body);
-        func.instruction(&Instruction::Call(self.fn_region_exit()));
+        if matches!(self.ty_of(body), Some(Ty::Base(_))) {
+            func.instruction(&Instruction::Call(self.fn_region_exit()));
+        } else {
+            // mem[8] = mem[8] - 4: pop the region stack only.
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Const(8));
+            func.instruction(&Instruction::I32Load(mem_arg(0)));
+            func.instruction(&Instruction::I32Const(4));
+            func.instruction(&Instruction::I32Sub);
+            func.instruction(&Instruction::I32Store(mem_arg(0)));
+        }
+    }
+
+    /// Consume the value of type `ty` on the stack, and overwrite the
+    /// strings in it with zeros. A value of a recursive type is wiped by
+    /// its region only: there is no drop function for each type yet.
+    fn wipe_value(&mut self, func: &mut Function, ty: &Ty) {
+        use wasm_encoder::BlockType::Empty;
+        match ty {
+            Ty::String(_) => {
+                func.instruction(&Instruction::Call(self.fn_string_drop()));
+            }
+            Ty::Region { inner, .. } => self.wipe_value(func, inner),
+            Ty::Prod { left, right } if ty.is_linear() => {
+                let (first, second) = (ty_to_valtype(left), ty_to_valtype(right));
+                let (second_offset, _) = pair_layout(first, second);
+                self.wipe_parts(func, &[(left, 0), (right, second_offset)]);
+            }
+            Ty::Tuple(elements) if ty.is_linear() && elements.len() > 2 => {
+                let parts: Vec<(&Ty, u64)> = elements
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (t, i as u64 * TUPLE_SLOT as u64))
+                    .collect();
+                self.wipe_parts(func, &parts);
+            }
+            Ty::Sum { left, right } if ty.is_linear() => {
+                let cell = self.locals.temp();
+                func.instruction(&Instruction::LocalTee(cell));
+                func.instruction(&Instruction::I32Load(mem_arg(0))); // tag
+                func.instruction(&Instruction::If(Empty));
+                self.wipe_part(func, cell, right, sum_payload_offset(ty_to_valtype(right)));
+                func.instruction(&Instruction::Else);
+                self.wipe_part(func, cell, left, sum_payload_offset(ty_to_valtype(left)));
+                func.instruction(&Instruction::End);
+            }
+            Ty::List(element) if element.is_linear() => {
+                // for i in (0..length).rev() { wipe(list[i]) }
+                let list = self.locals.temp();
+                let i = self.locals.temp();
+                func.instruction(&Instruction::LocalTee(list));
+                func.instruction(&Instruction::I32Load(mem_arg(4)));
+                func.instruction(&Instruction::LocalSet(i));
+                func.instruction(&Instruction::Block(Empty));
+                func.instruction(&Instruction::Loop(Empty));
+                func.instruction(&Instruction::LocalGet(i));
+                func.instruction(&Instruction::I32Eqz);
+                func.instruction(&Instruction::BrIf(1));
+                func.instruction(&Instruction::LocalGet(list));
+                func.instruction(&Instruction::LocalGet(i));
+                func.instruction(&Instruction::I32Const(1));
+                func.instruction(&Instruction::I32Sub);
+                func.instruction(&Instruction::LocalTee(i));
+                func.instruction(&Instruction::Call(self.fn_list_get()));
+                emit_from_slot(func, ty_to_valtype(element));
+                self.wipe_value(func, element);
+                func.instruction(&Instruction::Br(0));
+                func.instruction(&Instruction::End);
+                func.instruction(&Instruction::End);
+            }
+            _ => {
+                func.instruction(&Instruction::Drop);
+            }
+        }
+    }
+
+    /// Consume the cell on the stack, and wipe its parts: each one is a
+    /// type and an offset.
+    fn wipe_parts(&mut self, func: &mut Function, parts: &[(&Ty, u64)]) {
+        let cell = self.locals.temp();
+        func.instruction(&Instruction::LocalSet(cell));
+        for (ty, offset) in parts {
+            self.wipe_part(func, cell, ty, *offset);
+        }
+    }
+
+    fn wipe_part(&mut self, func: &mut Function, cell: u32, ty: &Ty, offset: u64) {
+        if ty.is_linear() {
+            func.instruction(&Instruction::LocalGet(cell));
+            emit_typed_load(func, ty_to_valtype(ty), offset);
+            self.wipe_value(func, ty);
+        }
     }
 
     /// `copy(e)` is the pair `(e, e)`.
@@ -6299,8 +6457,9 @@ mod tests {
         let entries =
             carriers::parse_access_sites_payload(&payload).expect("access-sites payload parses");
         // string_new (2 stores) + string_len (1 load) + string_concat
-        // (4 loads + 2 stores) + string_eq (4 loads) = 13 typed accesses.
-        assert_eq!(entries.len(), 13);
+        // (4 loads + 2 stores) + string_drop (2 loads + 2 stores) +
+        // string_eq (4 loads) = 17 typed accesses.
+        assert_eq!(entries.len(), 17);
 
         // Collect function bodies in index order + the import count so
         // entry.func_idx (imports-included space) maps to a body.

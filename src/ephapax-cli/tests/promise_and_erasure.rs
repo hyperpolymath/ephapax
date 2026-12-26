@@ -243,11 +243,13 @@ fn count(memory: &[u8], text: &str) -> usize {
 
 /// A string on the heap: a literal is in the data section, so "TOPSECRET"
 /// is built from two parts and exists only at run time.
-const SECRET: &str = "String.concat(String.new@r(\"TOP\"), String.new@r(\"SECRET\"))";
+const JOINED_TEXT: &str = "String.concat(String.new@r(\"TOP\"), String.new@r(\"SECRET\"))";
 
 #[test]
 fn region_exit_erases_what_the_region_allocated() {
-    let (n, memory) = run(&main_with(&format!("let s = {SECRET} in String.len(&s)")));
+    let (n, memory) = run(&main_with(&format!(
+        "let s = {JOINED_TEXT} in String.len(&s)"
+    )));
     assert_eq!(n, 9);
     assert_eq!(count(&memory, "TOPSECRET"), 0);
 }

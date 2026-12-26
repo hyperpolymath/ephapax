@@ -29,6 +29,8 @@ use ephapax_syntax::{
 use smol_str::SmolStr;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 /// Type checking errors
@@ -337,8 +339,10 @@ pub struct Context {
     vars: HashMap<Var, CtxEntry>,
     /// Active regions
     regions: Vec<RegionName>,
-    /// Counter for [`CtxEntry::id`].
-    next_id: u64,
+    /// Counter for [`CtxEntry::id`]. Every copy of the context shares it, so
+    /// that to go back to an earlier copy (as the check of a second branch
+    /// does) never gives the id of one binding to another.
+    next_id: Arc<AtomicU64>,
     /// The linear bindings that are used up, by [`CtxEntry::id`]: also
     /// those that are shadowed or out of scope.
     used_up: HashSet<u64>,
@@ -352,8 +356,7 @@ impl Context {
     /// Extend context with new binding, tagged with the current region and binding form.
     pub fn extend(&mut self, name: Var, ty: Ty, binding_form: BindingForm) {
         let region = self.regions.last().cloned();
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.vars.insert(
             name,
             CtxEntry {
@@ -1770,10 +1773,17 @@ impl TypeChecker {
         let shadowed = self
             .ctx
             .bind_scoped(param.clone(), param_ty.clone(), BindingForm::Param);
-        let used_mark = self.loans_used.len();
+        let (used_mark, lent_mark) = (self.loans_used.len(), self.lent.len());
+        let first_local = self.ctx.next_id.load(Ordering::Relaxed) - 1;
         let body_ty = self.check(body)?;
-        // The closure needs, at each call, every borrow that its body uses.
-        self.lent.extend_from_slice(&self.loans_used[used_mark..]);
+        // The closure needs, at each call, every borrow of a captured
+        // binding that its body uses. The parameter and the bindings in the
+        // body are new at each call.
+        self.lent.truncate(lent_mark);
+        let captured = self.loans_used.drain(used_mark..);
+        let captured: Vec<Loan> = captured.filter(|(_, id)| *id < first_local).collect();
+        self.lent.extend_from_slice(&captured);
+        self.loans_used.extend(captured);
 
         if let Some(entry) = self.ctx.end_scope(param, shadowed) {
             if entry.demands_consumption() && !entry.used {

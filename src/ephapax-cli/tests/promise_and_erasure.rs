@@ -264,6 +264,26 @@ fn a_number_read_through_a_borrow_does_not_hold_it() {
     assert_accepted(&main_with(&format!("{S} String.len(&s) + (drop(s); 0)")));
 }
 
+/// A binding that is used up in a branch or in a closure body is not the
+/// owner of a later borrow.
+#[test]
+fn a_binding_used_up_elsewhere_is_not_the_owner() {
+    for body in [
+        "let s = if true then String.new@r(\"a\") else (let t = String.new@r(\"b\") in (drop(t); String.new@r(\"c\"))) in let n = String.len(&s) in (drop(s); n)",
+        "let f = fn(x: String@r) -> let n = String.len(&x) in (drop(x); n) in f(String.new@r(\"hi\"))",
+        "let f = fn(x: I32) -> let t = String.new@r(\"b\") in let n = String.len(&t) in (drop(t); n) in f(1) + f(2)",
+    ] {
+        assert_accepted(&main_with(body));
+    }
+    // A capture still counts when the closure is in another closure.
+    assert_borrow_outlives(&main_with(&format!(
+        "{S} let f = fn(x: I32) -> (let g = fn(y: I32) -> y + String.len(&s) in g(x)) in (drop(s); f(1))"
+    )));
+    assert_borrow_outlives(&main_with(&format!(
+        "{S} let f = fn(x: I32) -> fn(y: I32) -> y + String.len(&s) in (drop(s); let g = f(1) in g(2))"
+    )));
+}
+
 /// The value of a guard is used to pick the arm.
 #[test]
 fn a_promise_in_a_guard_does_not_reach_the_result() {

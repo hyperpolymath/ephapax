@@ -20,6 +20,8 @@ Because `+drop+` now erases, a borrow used after its owner is used up would
 read a cleared string. That is now `+BorrowOutlivesOwner+`
 (`+let b = &s in (drop(s); String.len(b))+`). No mechanised proof covers
 this rule either.
+The first version also rejected some valid programs: a binding used up in a
+branch or in a closure body could be taken for the owner of a later borrow.
 * *Erasure*: `+drop+` and `+String.concat+` overwrite the strings that they
 consume with zeros, and region exit overwrites everything that the region
 allocated. `+drop+` emitted no code for this before.

@@ -209,8 +209,9 @@ pub enum TypeError {
     PromiseLost { binding: Var, origin: Var },
 
     /// A value that must be used exactly once is discarded without being
-    /// given a name: as a statement of a block, or as a borrowed temporary.
-    #[error("The value of `{origin}` must be used exactly once, but this expression throws it away, so it would be silently lost. Pass it on, or, if you mean to throw it away, `drop` it (when it is a linear value such as a String)")]
+    /// given a name: as a statement of a block, as a borrowed temporary, or
+    /// as the part of a value that a projection or a pattern leaves out.
+    #[error("The value of `{origin}` must be used exactly once, but this expression throws it away, so it would be silently lost. Pass it on (to keep every part of a pair or a tuple, take it apart with `let (a, b) = ...`), or, if you mean to throw it away, `drop` it (when it is a linear value such as a String)")]
     PromiseDiscarded { origin: Var },
 
     /// Raw variadic `__ffi("sym", ...)` has no formal-core
@@ -256,6 +257,27 @@ pub enum BindingForm {
     Param,
 }
 
+/// One step from a value to a part of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The component of a pair or a tuple with this index.
+    Part(usize),
+    /// The payload of `inl` (0) or `inr` (1).
+    Side(usize),
+    /// Some element of a list.
+    Element,
+}
+
+/// A must-use binding (`let!`, linear parameter) whose value is in some
+/// other value, at `path` from the outside in. An empty path is the value
+/// itself. The place matters because a projection keeps one part and
+/// discards the others. `fold` and `unfold` add no step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Promise {
+    origin: Var,
+    path: Vec<Step>,
+}
+
 /// Typing context entry
 #[derive(Debug, Clone)]
 struct CtxEntry {
@@ -263,10 +285,10 @@ struct CtxEntry {
     used: bool,
     /// How this binding was introduced — `let` (affine) vs `let!` (linear).
     binding_form: BindingForm,
-    /// The must-use binding (`let!`, linear parameter) that the value of
-    /// this `let` came out of. The promise to use the value exactly once
+    /// The must-use bindings (`let!`, linear parameter) whose values are in
+    /// the value of this binding. The promise to use a value exactly once
     /// belongs to the value, so it follows the value into this binding.
-    promise: Option<Var>,
+    promises: Vec<Promise>,
     /// Which region this variable was bound in (None = top-level / no region).
     region: Option<RegionName>,
     /// Identity of this binding occurrence, so a later binding of the
@@ -279,8 +301,8 @@ impl CtxEntry {
     fn demands_consumption(&self) -> bool {
         match self.binding_form {
             BindingForm::LetBang => true,
-            BindingForm::Let => self.promise.is_some(),
-            BindingForm::Param => self.ty.is_linear(),
+            BindingForm::Let => !self.promises.is_empty(),
+            BindingForm::Param => self.ty.is_linear() || !self.promises.is_empty(),
         }
     }
 
@@ -323,7 +345,7 @@ impl Context {
                 ty,
                 used: false,
                 binding_form,
-                promise: None,
+                promises: Vec::new(),
                 region,
                 id,
             },
@@ -342,11 +364,11 @@ impl Context {
         shadowed
     }
 
-    /// Record that the value of the binding `name` came out of a must-use
-    /// binding ([`CtxEntry::promise`]).
-    fn set_promise(&mut self, name: &Var, promise: Option<Var>) {
+    /// Record the must-use bindings whose values are in the value of the
+    /// binding `name` ([`CtxEntry::promises`]).
+    fn set_promises(&mut self, name: &Var, promises: Vec<Promise>) {
         if let Some(entry) = self.vars.get_mut(name) {
-            entry.promise = promise;
+            entry.promises = promises;
         }
     }
 
@@ -1018,10 +1040,10 @@ pub struct TypeChecker {
     next_unif: u32,
     wildcard_obligations: Vec<(Span, Ty)>,
     /// The must-use bindings whose values can be in the value of the
-    /// expression being checked, in the order of their uses. Each form
+    /// expression being checked, and where, in the order of their uses. Each form
     /// that gives the value a new owner, or ends its life, cuts the list
     /// back to where it was; see [`TypeChecker::check`].
-    carried: Vec<Var>,
+    carried: Vec<Promise>,
     /// Solved unification variables: id -> type.
     unif_solutions: HashMap<u32, Ty>,
     /// Data declarations visible to the current module.
@@ -1249,8 +1271,14 @@ impl TypeChecker {
         // expression consumed, it consumed for good. (A type that is not
         // known yet is taken to hold one.)
         let known = self.resolve(&ty);
-        if !known.is_linear() && !has_unif(&known) && !passes_value_on(&expr.kind) {
-            self.carried.truncate(mark);
+        if !passes_value_on(&expr.kind) {
+            if !known.is_linear() && !has_unif(&known) {
+                self.carried.truncate(mark);
+            }
+            // It can hold one, but nothing says where.
+            for promise in &mut self.carried[mark..] {
+                promise.path.clear();
+            }
         }
         self.expr_types.insert(expr.id, ty.clone());
         self.checked_in_body.push(expr.id);
@@ -1261,14 +1289,110 @@ impl TypeChecker {
     /// must be used exactly once: the caller discards that value.
     fn no_promise_discarded(&self, s: Span, mark: usize) -> Result<(), SpannedTypeError> {
         match self.carried.get(mark) {
-            Some(origin) => Err(self.at(
+            Some(promise) => Err(self.at(
                 s,
                 TypeError::PromiseDiscarded {
-                    origin: origin.clone(),
+                    origin: promise.origin.clone(),
                 },
             )),
             None => Ok(()),
         }
+    }
+
+    /// The value checked since `mark` became a part of a larger value, at
+    /// `step`.
+    fn put_inside(&mut self, mark: usize, step: Step) {
+        for promise in &mut self.carried[mark..] {
+            promise.path.insert(0, step);
+        }
+    }
+
+    /// Of the value checked since `mark`, only the part at `step` is kept,
+    /// and `result` is its type. An error if another part has a promise.
+    /// A promise on the whole value is met by taking it apart, unless the
+    /// part is itself must-use.
+    fn keep_part(
+        &mut self,
+        s: Span,
+        mark: usize,
+        step: Step,
+        result: &Ty,
+    ) -> Result<(), SpannedTypeError> {
+        let result = self.resolve(result);
+        let holds = result.is_linear() || has_unif(&result);
+        for mut promise in self.carried.split_off(mark) {
+            match promise.path.first() {
+                None if !holds => continue,
+                None => {}
+                // Which element an index selects is not known here.
+                Some(first) if *first == step && step != Step::Element => {
+                    promise.path.remove(0);
+                }
+                Some(_) => {
+                    let origin = promise.origin;
+                    return Err(self.at(s, TypeError::PromiseDiscarded { origin }));
+                }
+            }
+            self.carried.push(promise);
+        }
+        Ok(())
+    }
+
+    /// The error for a binding that ends its scope unused with `promises`
+    /// in it. A name that the compiler made is not shown.
+    fn promise_lost(
+        &self,
+        s: Span,
+        binding: &Var,
+        promises: Vec<Promise>,
+    ) -> Option<SpannedTypeError> {
+        let origin = promises.into_iter().next()?.origin;
+        Some(if binding.starts_with('_') {
+            self.at(s, TypeError::PromiseDiscarded { origin })
+        } else {
+            let binding = binding.clone();
+            self.at(s, TypeError::PromiseLost { binding, origin })
+        })
+    }
+
+    /// The error for a binder of a pattern or of a `case` arm that ends its
+    /// scope unused, if it must be used.
+    fn binder_unused(&self, s: Span, name: &Var, entry: &CtxEntry) -> Option<SpannedTypeError> {
+        if entry.used || !entry.demands_consumption() {
+            None
+        } else if entry.ty.is_linear() {
+            Some(self.at(s, TypeError::LinearVariableNotConsumed(name.clone())))
+        } else {
+            self.promise_lost(s, name, entry.promises.clone())
+        }
+    }
+
+    /// Give the binders of `pattern`, which are in the context, the
+    /// `promises` of the value that it takes apart.
+    fn share_out(
+        &mut self,
+        s: Span,
+        pattern: &Pattern,
+        promises: &[Promise],
+    ) -> Result<(), SpannedTypeError> {
+        for promise in promises {
+            match reach(&self.data_registry, pattern, &promise.path) {
+                Reached::Binder(name, rest) => {
+                    if let Some(entry) = self.ctx.vars.get_mut(name) {
+                        entry.promises.push(Promise {
+                            origin: promise.origin.clone(),
+                            path: rest.to_vec(),
+                        });
+                    }
+                }
+                Reached::Wildcard => {
+                    let origin = promise.origin.clone();
+                    return Err(self.at(s, TypeError::PromiseDiscarded { origin }));
+                }
+                Reached::Inspected | Reached::Absent => {}
+            }
+        }
+        Ok(())
     }
 
     /// The type of every expression checked so far, with unification
@@ -1398,8 +1522,19 @@ impl TypeChecker {
         self.ctx.mark_used(name).map_err(|e| self.at(s, e))?;
         if let Some(entry) = self.ctx.vars.get(name) {
             if entry.demands_consumption() {
-                let origin = entry.promise.clone().unwrap_or_else(|| name.clone());
-                self.carried.push(origin);
+                // A `let` only passes promises on; the others make one.
+                let makes_one = match entry.binding_form {
+                    BindingForm::LetBang => true,
+                    BindingForm::Let => false,
+                    BindingForm::Param => entry.ty.is_linear(),
+                };
+                if makes_one {
+                    self.carried.push(Promise {
+                        origin: name.clone(),
+                        path: Vec::new(),
+                    });
+                }
+                self.carried.extend(entry.promises.iter().cloned());
             }
         }
 
@@ -1490,9 +1625,8 @@ impl TypeChecker {
     ) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
         let value_ty = self.check(value)?;
-        // The new binding takes over the promise of the value, if any.
-        let promise = self.carried.get(mark).cloned();
-        self.carried.truncate(mark);
+        // The new binding takes over the promises of the value.
+        let promises = self.carried.split_off(mark);
 
         if let Some(declared) = ty_ann {
             // The desugarer gives a constructor the binder `#<name>` and
@@ -1528,7 +1662,7 @@ impl TypeChecker {
         let shadowed = self
             .ctx
             .bind_scoped(name.clone(), resolved_ty, BindingForm::Let);
-        self.ctx.set_promise(name, promise);
+        self.ctx.set_promises(name, promises);
         let body_ty = self.check(body);
         let entry = self.ctx.end_scope(name, shadowed);
         let body_ty = body_ty?;
@@ -1536,19 +1670,12 @@ impl TypeChecker {
         // `let` is AFFINE — unconsumed bindings are allowed (implicit
         // drop), but not when that would lose a value that was promised
         // to be used exactly once.
-        if let Some(CtxEntry {
-            promise: Some(origin),
-            used: false,
-            ..
-        }) = entry
-        {
+        if let Some(entry) = entry.filter(|e| !e.used) {
             // `a; b` is `let _ = a in b`: the program names no binding.
-            return Err(if name == "_" {
-                self.at(value.span, TypeError::PromiseDiscarded { origin })
-            } else {
-                let binding = name.clone();
-                self.at(s, TypeError::PromiseLost { binding, origin })
-            });
+            let at = if name == "_" { value.span } else { s };
+            if let Some(error) = self.promise_lost(at, name, entry.promises) {
+                return Err(error);
+            }
         }
         Ok(body_ty)
     }
@@ -1803,8 +1930,10 @@ impl TypeChecker {
     ) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
         let value_ty = self.check(value)?;
-        // `let!` makes the promise anew, under its own name.
-        self.carried.truncate(mark);
+        // `let!` makes the promise anew, under its own name. The promises
+        // on parts of the value stay: `let!` can be met by a projection.
+        let mut promises = self.carried.split_off(mark);
+        promises.retain(|p| !p.path.is_empty());
 
         if let Some(declared) = ty_ann {
             if *declared != value_ty {
@@ -1821,6 +1950,7 @@ impl TypeChecker {
         let shadowed = self
             .ctx
             .bind_scoped(name.clone(), value_ty.clone(), BindingForm::LetBang);
+        self.ctx.set_promises(name, promises);
         let body_ty = self.check(body)?;
 
         // let! bindings MUST be consumed — regardless of type. The entry
@@ -1837,8 +1967,12 @@ impl TypeChecker {
     }
 
     fn check_pair(&mut self, left: &Expr, right: &Expr) -> Result<Ty, SpannedTypeError> {
+        let mark = self.carried.len();
         let left_ty = self.check(left)?;
+        self.put_inside(mark, Step::Part(0));
+        let mark = self.carried.len();
         let right_ty = self.check(right)?;
+        self.put_inside(mark, Step::Part(1));
 
         Ok(Ty::Prod {
             left: Box::new(left_ty),
@@ -1847,6 +1981,7 @@ impl TypeChecker {
     }
 
     fn check_fst(&mut self, s: Span, inner: &Expr) -> Result<Ty, SpannedTypeError> {
+        let mark = self.carried.len();
         let inner_ty = self.check(inner)?;
 
         match inner_ty {
@@ -1857,6 +1992,7 @@ impl TypeChecker {
                         TypeError::LinearProjectionDiscard(Ty::Prod { left, right }),
                     ));
                 }
+                self.keep_part(s, mark, Step::Part(0), &left)?;
                 Ok(*left)
             }
             _ => Err(self.at(
@@ -1873,6 +2009,7 @@ impl TypeChecker {
     }
 
     fn check_snd(&mut self, s: Span, inner: &Expr) -> Result<Ty, SpannedTypeError> {
+        let mark = self.carried.len();
         let inner_ty = self.check(inner)?;
 
         match inner_ty {
@@ -1883,6 +2020,7 @@ impl TypeChecker {
                         TypeError::LinearProjectionDiscard(Ty::Prod { left, right }),
                     ));
                 }
+                self.keep_part(s, mark, Step::Part(1), &right)?;
                 Ok(*right)
             }
             _ => Err(self.at(
@@ -1905,7 +2043,9 @@ impl TypeChecker {
     /// injection has each type on its other side. The `fold` of a
     /// recursive type makes the annotations under it agree.
     fn check_inl(&mut self, _s: Span, ty: &Ty, value: &Expr) -> Result<Ty, SpannedTypeError> {
+        let mark = self.carried.len();
         let value_ty = self.check(value)?;
+        self.put_inside(mark, Step::Side(0));
         let (ty, _) = self.instantiate(ty.clone());
 
         Ok(Ty::Sum {
@@ -1916,7 +2056,9 @@ impl TypeChecker {
 
     /// `inr[ty](value)`: as [`Self::check_inl`], for the other side.
     fn check_inr(&mut self, _s: Span, ty: &Ty, value: &Expr) -> Result<Ty, SpannedTypeError> {
+        let mark = self.carried.len();
         let value_ty = self.check(value)?;
+        self.put_inside(mark, Step::Side(1));
         let (ty, _) = self.instantiate(ty.clone());
 
         Ok(Ty::Sum {
@@ -1936,8 +2078,17 @@ impl TypeChecker {
     ) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
         let scrutinee_ty = self.check(scrutinee)?;
-        // The binders of the arms are must-use when they are linear.
-        self.carried.truncate(mark);
+        // The binders of the arms are must-use when they are linear, and
+        // take over the promises on the payload.
+        let promises = self.carried.split_off(mark);
+        let payload = |side: usize| -> Vec<Promise> {
+            let on_side = |p: &&Promise| p.path.first() == Some(&Step::Side(side));
+            let taken_out = |p: &Promise| Promise {
+                origin: p.origin.clone(),
+                path: p.path[1..].to_vec(),
+            };
+            promises.iter().filter(on_side).map(taken_out).collect()
+        };
 
         match scrutinee_ty {
             Ty::Sum { left, right } => {
@@ -1950,13 +2101,12 @@ impl TypeChecker {
                 let shadowed =
                     self.ctx
                         .bind_scoped(left_var.clone(), *left.clone(), BindingForm::Param);
+                self.ctx.set_promises(left_var, payload(0));
                 let left_result_ty = self.check(left_body)?;
 
                 if let Some(entry) = self.ctx.end_scope(left_var, shadowed) {
-                    if entry.demands_consumption() && !entry.used {
-                        return Err(
-                            self.at(s, TypeError::LinearVariableNotConsumed(left_var.clone()))
-                        );
+                    if let Some(error) = self.binder_unused(s, left_var, &entry) {
+                        return Err(error);
                     }
                 }
 
@@ -1968,13 +2118,12 @@ impl TypeChecker {
                 let shadowed =
                     self.ctx
                         .bind_scoped(right_var.clone(), *right.clone(), BindingForm::Param);
+                self.ctx.set_promises(right_var, payload(1));
                 let right_result_ty = self.check(right_body)?;
 
                 if let Some(entry) = self.ctx.end_scope(right_var, shadowed) {
-                    if entry.demands_consumption() && !entry.used {
-                        return Err(
-                            self.at(s, TypeError::LinearVariableNotConsumed(right_var.clone()))
-                        );
+                    if let Some(error) = self.binder_unused(s, right_var, &entry) {
+                        return Err(error);
                     }
                 }
 
@@ -2025,8 +2174,16 @@ impl TypeChecker {
 
         let mark = self.carried.len();
         let scrutinee_ty = self.check(scrutinee)?;
-        // The binders of the arms are must-use when they are linear.
-        self.carried.truncate(mark);
+        // The binders of the arms are must-use when they are linear, and
+        // take over the promises on what they bind. A pattern that looks
+        // at a value uses it, for the other arms too: `| 0 => a | _ => b`.
+        let mut promises = self.carried.split_off(mark);
+        let ctors = &self.data_registry;
+        promises.retain(|p| {
+            !arms
+                .iter()
+                .any(|arm| matches!(reach(ctors, &arm.pattern, &p.path), Reached::Inspected))
+        });
         let ctx_after_scrutinee = self.ctx.snapshot();
 
         let mut arm_result_ty: Option<Ty> = None;
@@ -2042,6 +2199,7 @@ impl TypeChecker {
                     return Err(self.at(s, TypeError::DuplicatePatternBinder(name.clone())));
                 }
             }
+            self.share_out(s, &arm.pattern, &promises)?;
 
             if let Some(guard) = &arm.guard {
                 // A false guard gives the value to the next arm, and that
@@ -2060,8 +2218,8 @@ impl TypeChecker {
 
             for name in &bound {
                 if let Some(entry) = self.ctx.vars.get(name) {
-                    if entry.demands_consumption() && !entry.used {
-                        return Err(self.at(s, TypeError::LinearVariableNotConsumed(name.clone())));
+                    if let Some(error) = self.binder_unused(s, name, entry) {
+                        return Err(error);
                     }
                 }
             }
@@ -2420,6 +2578,7 @@ impl TypeChecker {
             return Ok(Ty::List(Box::new(Ty::Base(BaseTy::I32))));
         }
 
+        let mark = self.carried.len();
         let elem_ty = self.check(&elements[0])?;
 
         for elem in &elements[1..] {
@@ -2435,6 +2594,7 @@ impl TypeChecker {
             }
         }
 
+        self.put_inside(mark, Step::Element);
         Ok(Ty::List(Box::new(elem_ty)))
     }
 
@@ -2444,8 +2604,12 @@ impl TypeChecker {
         list: &Expr,
         index: &Expr,
     ) -> Result<Ty, SpannedTypeError> {
+        let mark = self.carried.len();
         let list_ty = self.check(list)?;
+        // The index is used, not kept.
+        let after_list = self.carried.len();
         let index_ty = self.check(index)?;
+        self.carried.truncate(after_list);
 
         if index_ty != Ty::Base(BaseTy::I32) {
             return Err(self.at(
@@ -2466,6 +2630,7 @@ impl TypeChecker {
                 if elem_ty.is_linear() {
                     return Err(self.at(s, TypeError::LinearProjectionDiscard(Ty::List(elem_ty))));
                 }
+                self.keep_part(s, mark, Step::Element, &elem_ty)?;
                 Ok(*elem_ty)
             }
             _ => Err(self.at(
@@ -2497,8 +2662,10 @@ impl TypeChecker {
         }
 
         let mut elem_types = Vec::new();
-        for elem in elements {
+        for (i, elem) in elements.iter().enumerate() {
+            let mark = self.carried.len();
             elem_types.push(self.check(elem)?);
+            self.put_inside(mark, Step::Part(i));
         }
         Ok(Ty::Tuple(elem_types))
     }
@@ -2509,6 +2676,7 @@ impl TypeChecker {
         tuple: &Expr,
         index: usize,
     ) -> Result<Ty, SpannedTypeError> {
+        let mark = self.carried.len();
         let tuple_ty = self.check(tuple)?;
 
         // Projection consumes the container and returns one component;
@@ -2528,6 +2696,15 @@ impl TypeChecker {
         };
         if unselected_linear {
             return Err(self.at(s, TypeError::LinearProjectionDiscard(tuple_ty)));
+        }
+        let selected = match &tuple_ty {
+            Ty::Prod { left, .. } if index == 0 => Some(&**left),
+            Ty::Prod { right, .. } if index == 1 => Some(&**right),
+            Ty::Tuple(elems) => elems.get(index),
+            _ => None,
+        };
+        if let Some(selected) = selected {
+            self.keep_part(s, mark, Step::Part(index), selected)?;
         }
 
         match &tuple_ty {
@@ -2623,7 +2800,7 @@ impl TypeChecker {
         // Type check the body — its type is what the return clause receives
         let mark = self.carried.len();
         let body_ty = self.check(body)?;
-        let promise = self.carried.get(mark).cloned();
+        let promises = self.carried[mark..].to_vec();
         if clauses.iter().any(|c| c.op.is_empty()) {
             // The return clause takes the value over.
             self.carried.truncate(mark);
@@ -2640,15 +2817,16 @@ impl TypeChecker {
                     let shadowed =
                         self.ctx
                             .bind_scoped(param.clone(), body_ty.clone(), BindingForm::Let);
-                    self.ctx.set_promise(param, promise.clone());
+                    self.ctx.set_promises(param, promises.clone());
                     (param, shadowed)
                 });
                 let clause_ty = self.check(&clause.body)?;
                 if let Some((param, shadowed)) = scoped {
                     let entry = self.ctx.end_scope(param, shadowed);
-                    if let Some(origin) = entry.filter(|e| !e.used).and_then(|e| e.promise) {
-                        let binding = param.clone();
-                        return Err(self.at(s, TypeError::PromiseLost { binding, origin }));
+                    if let Some(entry) = entry.filter(|e| !e.used) {
+                        if let Some(error) = self.promise_lost(s, param, entry.promises) {
+                            return Err(error);
+                        }
                     }
                 }
                 result_ty = Some(clause_ty);
@@ -3217,6 +3395,72 @@ fn check_fn(
     Ok(ret_ty)
 }
 
+/// What a pattern does with the part of a value at some path.
+enum Reached<'a> {
+    /// A binder takes it, or a value that has it at the rest of the path.
+    Binder(&'a Var, &'a [Step]),
+    /// A wildcard discards it.
+    Wildcard,
+    /// The pattern looks at it: a literal, or a pattern with parts.
+    Inspected,
+    /// The pattern does not match a value that has this part.
+    Absent,
+}
+
+/// The rest of `path` inside the payload of `ctor`, if the path goes there.
+/// Follows the encoding of [`right_nested_sum`].
+fn payload_path<'a>(
+    ctors: &DataCtorRegistry,
+    ctor: &SmolStr,
+    mut path: &'a [Step],
+) -> Option<&'a [Step]> {
+    let names = &ctors.get_type(&ctors.get_ctor(ctor)?.parent)?.ctor_names;
+    let index = names.iter().position(|name| name == ctor)?;
+    for _ in 0..index {
+        path = path.strip_prefix(&[Step::Side(1)])?;
+    }
+    if index + 1 < names.len() {
+        path = path.strip_prefix(&[Step::Side(0)])?;
+    }
+    Some(path)
+}
+
+/// The field pattern that `path` goes to in a payload, and the rest of the
+/// path. Follows the encoding of [`build_payload_ty`]. A path that ends at
+/// the payload as a whole goes to no field.
+fn field_path<'a>(args: &'a [Pattern], mut path: &'a [Step]) -> Option<(&'a Pattern, &'a [Step])> {
+    let (last, init) = args.split_last()?;
+    for arg in init {
+        match path {
+            [Step::Part(0), rest @ ..] => return Some((arg, rest)),
+            [Step::Part(1), rest @ ..] => path = rest,
+            _ => return None,
+        }
+    }
+    Some((last, path))
+}
+
+/// What `pattern` does with the part of a value at `path`.
+fn reach<'a>(ctors: &DataCtorRegistry, pattern: &'a Pattern, path: &'a [Step]) -> Reached<'a> {
+    match (pattern, path) {
+        (Pattern::Var(name), _) => Reached::Binder(name, path),
+        (Pattern::Wildcard, _) => Reached::Wildcard,
+        (_, []) => Reached::Inspected,
+        (Pattern::Pair(left, _), [Step::Part(0), rest @ ..]) => reach(ctors, left, rest),
+        (Pattern::Pair(_, right), [Step::Part(1), rest @ ..]) => reach(ctors, right, rest),
+        (Pattern::Tuple(parts), [Step::Part(i), rest @ ..]) if *i < parts.len() => {
+            reach(ctors, &parts[*i], rest)
+        }
+        (Pattern::Constructor { ctor, args }, _) => {
+            match payload_path(ctors, ctor, path).and_then(|rest| field_path(args, rest)) {
+                Some((field, rest)) => reach(ctors, field, rest),
+                None => Reached::Absent,
+            }
+        }
+        _ => Reached::Absent,
+    }
+}
+
 /// The value of an expression of this form is the value of one of its
 /// parts, or holds it. For a value of a type that is not linear, these are
 /// the forms that pass on the promise of a `let!`: `let y = x` renames the
@@ -3233,6 +3477,10 @@ fn passes_value_on(kind: &ExprKind) -> bool {
             | ExprKind::Match { .. }
             | ExprKind::Case { .. }
             | ExprKind::Pair { .. }
+            | ExprKind::Fst(_)
+            | ExprKind::Snd(_)
+            | ExprKind::TupleIndex { .. }
+            | ExprKind::ListIndex { .. }
             | ExprKind::TupleLit(_)
             | ExprKind::ListLit(_)
             | ExprKind::Inl { .. }

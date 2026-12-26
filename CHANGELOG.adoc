@@ -12,7 +12,8 @@ Gate: `+src/ephapax-cli/tests/promise_and_erasure.rs+`.
 parameter) could be moved into a `+let+` and lost with no error, since
 `+860ec3a+` (2026-03-27). The promise now follows the value: such a
 program is `+PromiseLost+`, and a must-use value thrown away as a statement
-or as a borrowed temporary is `+PromiseDiscarded+`. A `+let+` of a value
+or as a borrowed temporary is `+PromiseDiscarded+`, as is a projection or
+a pattern that leaves out a promised part (`+let! n = 5 in (n, 1).1+`). A `+let+` of a value
 with no promise can still be dropped. No mechanised proof covers the rule.
 * *Erasure*: `+drop+` and `+String.concat+` overwrite the strings that they
 consume with zeros, and region exit overwrites everything that the region

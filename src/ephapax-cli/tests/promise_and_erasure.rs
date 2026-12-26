@@ -169,6 +169,99 @@ fn a_let_bang_number_keeps_its_promise_too() {
     assert_accepted("fn main(): I32 =\n  let! x = 5 in let y = x + 1 in 0\n");
 }
 
+/// A number is not linear by its type, so only the promise protects it.
+#[test]
+fn taking_one_part_does_not_lose_the_promise_on_another() {
+    for body in [
+        "(n, 1).1",
+        "(1, n).0",
+        "((n, 1), 2).1",
+        "((n, 1), 2).0.1",
+        "(n, 1, 2).1",
+        "(n, 1).1 + 1",
+        "[n, 1][1]",
+        "let p = ((n, 1), 2) in p.1",
+        "let p = ((n, 1), 2) in let q = p.0 in q.1",
+        "let! p = ((n, 1), 2) in p.1",
+        "match (n, 1) of | (_, b) => b end",
+    ] {
+        assert_discarded(&main_with(&format!("let! n = 5 in {body}")), "n");
+    }
+    for (body, binding) in [
+        ("let (a, b) = (n, 1) in b", "a"),
+        ("let p = (n, 1) in let (a, b) = p in b", "a"),
+        ("let p = (n, 1) in let q = p.0 in 0", "q"),
+    ] {
+        assert_lost(&main_with(&format!("let! n = 5 in {body}")), binding, "n");
+    }
+}
+
+#[test]
+fn taking_a_constructor_apart_does_not_lose_a_promise() {
+    let opt = |arms: &str| {
+        format!("data Opt = None | Some(I32)\nfn main(): I32 =\n  let! n = 5 in match Some(n) of {arms} end\n")
+    };
+    assert_discarded(&opt("| Some(_) => 1 | None => 0"), "n");
+    assert_lost(&opt("| Some(x) => 1 | None => 0"), "x", "n");
+    assert_accepted(&opt("| Some(x) => x | None => 0"));
+    // The same with the constructor on the other side of the sum.
+    let first = |arms: &str| {
+        format!("data Opt = Some(I32) | None\nfn main(): I32 =\n  let! n = 5 in match Some(n) of {arms} end\n")
+    };
+    assert_lost(&first("| Some(x) => 1 | None => 0"), "x", "n");
+    assert_accepted(&first("| Some(x) => x | None => 0"));
+    let two = |arm: &str| {
+        format!("data Two = Two(I32, I32)\nfn main(): I32 =\n  let! n = 5 in match Two(n, 1) of | {arm} end\n")
+    };
+    assert_discarded(&two("Two(_, b) => b"), "n");
+    assert_accepted(&two("Two(a, b) => a + b"));
+}
+
+/// Only the core syntax gives a constructor pattern to the core checker.
+#[test]
+fn a_core_constructor_pattern_finds_the_promised_field() {
+    let check = |body: &str| {
+        let src = format!(
+            "data Shape = Dot | Box(I32, I32, I32) | Line(I32)\nfn main(): I32 = let! n = 5 in match inr[()](inl[I32]((1, (n, 3)))) of {body} end\n"
+        );
+        type_check_module(&core_module(&src)).map_err(|e| e.error)
+    };
+    let rest = "| Dot => 0 | Line(x) => x";
+    assert_eq!(check(&format!("| Box(a, b, c) => b {rest}")), Ok(()));
+    let lost = check(&format!("| Box(a, b, c) => a {rest}"));
+    assert!(
+        matches!(&lost, Err(TypeError::PromiseLost { binding, origin }) if binding == "b" && origin == "n"),
+        "got {lost:?}"
+    );
+    let discarded = check(&format!("| Box(a, _, c) => a {rest}"));
+    assert!(
+        matches!(&discarded, Err(TypeError::PromiseDiscarded { origin }) if origin == "n"),
+        "got {discarded:?}"
+    );
+}
+
+/// The part that has the promise is the one that is kept, or the program
+/// looks at the value.
+#[test]
+fn taking_the_promised_part_keeps_the_promise() {
+    for body in [
+        "(n, 1).0",
+        "((n, 1), 2).0.0",
+        "let p = (n, 1) in let q = p.0 in q + 1",
+        "let! p = (n, 1) in p.0",
+        "let (a, b) = (n, 1) in a + b",
+        "match n of | 0 => 1 | _ => 2 end",
+        // The guard makes this one core `match`.
+        "match (n, 1) of | (0, b) if b == 1 => 1 | (_, b) => b end",
+    ] {
+        assert_accepted(&main_with(&format!("let! n = 5 in {body}")));
+    }
+    // Taking a pair apart is a use of the pair.
+    assert_accepted(&main_with("let! p = (1, 2) in p.1"));
+    assert_accepted(&main_with("let! p = (1, 2) in let a = p.1 in 0"));
+    assert_accepted(&main_with("let m = 5 in (m, 1).1"));
+}
+
 #[test]
 fn branches_must_agree_on_a_promised_let() {
     let err = error_of(&main_with(&format!(

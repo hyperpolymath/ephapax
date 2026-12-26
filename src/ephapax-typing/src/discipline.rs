@@ -40,15 +40,22 @@
 //! makes the same promise.
 //!
 //! `TypeChecker::carried` lists the must-use bindings whose value can be in
-//! the value of the current expression. A `let` takes the first one over
-//! (`CtxEntry::promise`). The list is cut back when the value has a new
-//! must-use owner (`let!`, a pattern binder), or when the result cannot
+//! the value of the current expression, each with its place there
+//! (`Promise::path`). A binding takes them over (`CtxEntry::promises`). A
+//! projection or a pattern passes on the promises of the parts it keeps;
+//! to leave out a part that has one is `PromiseDiscarded`, also when the
+//! type of the part is not linear: `let! n = 5 in (n, 1).1`.
+//!
+//! The list is cut back when the value has a new owner, or when the result cannot
 //! hold it: a type that is not linear, unless the form only passes a value
 //! on (`passes_value_on`). A discarded statement or a borrowed temporary
 //! that carries a promise is `PromiseDiscarded`.
 //!
 //! This is conservative for calls: a linear result of `f(s)` carries the
 //! promise of `s`, because the signature does not say whether it holds `s`.
+//! It is permissive for a value that is not linear by type: to pass it to a
+//! function is a use, whatever the function does with it. An index into a
+//! list with a promised element is rejected, as the index is not known.
 //! No mechanised proof covers this rule. Coq `T_Let` requires that every
 //! `let` is consumed, so the formal model has no affine `let` yet.
 //!

@@ -214,6 +214,11 @@ pub enum TypeError {
     #[error("The value of `{origin}` must be used exactly once, but this expression throws it away, so it would be silently lost. Pass it on (to keep every part of a pair or a tuple, take it apart with `let (a, b) = ...`), or, if you mean to throw it away, `drop` it (when it is a linear value such as a String)")]
     PromiseDiscarded { origin: Var },
 
+    /// A borrow is used after its owner was used up, or the owner is used
+    /// up while the same expression still needs the borrow.
+    #[error("`{owner}` is dropped or moved away while something still needs a borrow of it (`&{owner}`), so the borrow would read memory that is gone. Finish with the borrow before you use up `{owner}`")]
+    BorrowOutlivesOwner { owner: Var },
+
     /// Raw variadic `__ffi("sym", ...)` has no formal-core
     /// representation and no sound wasm lowering (v2 plan E1); typed
     /// `extern "abi" { fn ... }` declarations are the only FFI path.
@@ -278,6 +283,10 @@ struct Promise {
     path: Vec<Step>,
 }
 
+/// The binding that a borrow borrows from: its name, and its
+/// [`CtxEntry::id`].
+type Loan = (Var, u64);
+
 /// Typing context entry
 #[derive(Debug, Clone)]
 struct CtxEntry {
@@ -289,6 +298,9 @@ struct CtxEntry {
     /// the value of this binding. The promise to use a value exactly once
     /// belongs to the value, so it follows the value into this binding.
     promises: Vec<Promise>,
+    /// The linear bindings that a borrow in the value of this binding can
+    /// borrow from.
+    loans: Vec<Loan>,
     /// Which region this variable was bound in (None = top-level / no region).
     region: Option<RegionName>,
     /// Identity of this binding occurrence, so a later binding of the
@@ -327,6 +339,9 @@ pub struct Context {
     regions: Vec<RegionName>,
     /// Counter for [`CtxEntry::id`].
     next_id: u64,
+    /// The linear bindings that are used up, by [`CtxEntry::id`]: also
+    /// those that are shadowed or out of scope.
+    used_up: HashSet<u64>,
 }
 
 impl Context {
@@ -346,6 +361,7 @@ impl Context {
                 used: false,
                 binding_form,
                 promises: Vec::new(),
+                loans: Vec::new(),
                 region,
                 id,
             },
@@ -369,6 +385,14 @@ impl Context {
     fn set_promises(&mut self, name: &Var, promises: Vec<Promise>) {
         if let Some(entry) = self.vars.get_mut(name) {
             entry.promises = promises;
+        }
+    }
+
+    /// Record what the borrows in the value of the binding `name` can
+    /// borrow from ([`CtxEntry::loans`]).
+    fn set_loans(&mut self, name: &Var, loans: Vec<Loan>) {
+        if let Some(entry) = self.vars.get_mut(name) {
+            entry.loans = loans;
         }
     }
 
@@ -412,6 +436,9 @@ impl Context {
                 return Err(TypeError::LinearVariableReused(name.clone()));
             }
             entry.used = true;
+            if entry.ty.is_linear() {
+                self.used_up.insert(entry.id);
+            }
             Ok(())
         } else {
             Err(TypeError::UnboundVariable(name.clone()))
@@ -511,6 +538,7 @@ impl Context {
 
     /// Merge two contexts after branch checking.
     pub fn merge_branches(&mut self, other: &Context) {
+        self.used_up.extend(&other.used_up);
         for (name, entry) in &mut self.vars {
             if let Some(other_entry) = other.vars.get(name) {
                 entry.used |= other_entry.used;
@@ -1044,6 +1072,13 @@ pub struct TypeChecker {
     /// that gives the value a new owner, or ends its life, cuts the list
     /// back to where it was; see [`TypeChecker::check`].
     carried: Vec<Promise>,
+    /// The bindings that a borrow in the value of the expression being
+    /// checked can borrow from. Cut back as `carried` is.
+    lent: Vec<Loan>,
+    /// Every loan that a lambda body being checked has used.
+    loans_used: Vec<Loan>,
+    /// How many calls of [`TypeChecker::check`] are open.
+    depth: usize,
     /// Solved unification variables: id -> type.
     unif_solutions: HashMap<u32, Ty>,
     /// Data declarations visible to the current module.
@@ -1065,6 +1100,9 @@ impl TypeChecker {
             next_unif: 0,
             wildcard_obligations: Vec::new(),
             carried: Vec::new(),
+            lent: Vec::new(),
+            loans_used: Vec::new(),
+            depth: 0,
             unif_solutions: HashMap::new(),
             data_registry: DataCtorRegistry::new(),
         }
@@ -1265,12 +1303,27 @@ impl TypeChecker {
     /// (most precise). Errors originating at THIS level carry this
     /// expression's span.
     pub fn check(&mut self, expr: &Expr) -> Result<Ty, SpannedTypeError> {
+        self.depth += 1;
+        let result = self.check_value(expr);
+        self.depth -= 1;
+        if self.depth == 0 {
+            // Nothing is left that could need a borrow in this value.
+            self.lent.clear();
+        }
+        result
+    }
+
+    fn check_value(&mut self, expr: &Expr) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
+        let lent_mark = self.lent.len();
         let ty = self.check_kind(expr)?;
         // The result cannot hold a must-use value: whatever this
         // expression consumed, it consumed for good. (A type that is not
         // known yet is taken to hold one.)
         let known = self.resolve(&ty);
+        if !may_hold_borrow(&known) {
+            self.lent.truncate(lent_mark);
+        }
         if !passes_value_on(&expr.kind) {
             if !known.is_linear() && !has_unif(&known) {
                 self.carried.truncate(mark);
@@ -1365,6 +1418,17 @@ impl TypeChecker {
         } else {
             self.promise_lost(s, name, entry.promises.clone())
         }
+    }
+
+    /// A borrow from each of `loans` is needed here.
+    fn use_loans(&mut self, s: Span, loans: &[Loan]) -> Result<(), SpannedTypeError> {
+        if let Some((owner, _)) = loans.iter().find(|(_, id)| self.ctx.used_up.contains(id)) {
+            let owner = owner.clone();
+            return Err(self.at(s, TypeError::BorrowOutlivesOwner { owner }));
+        }
+        self.lent.extend_from_slice(loans);
+        self.loans_used.extend_from_slice(loans);
+        Ok(())
     }
 
     /// Give the binders of `pattern`, which are in the context, the
@@ -1521,6 +1585,11 @@ impl TypeChecker {
 
         self.ctx.mark_used(name).map_err(|e| self.at(s, e))?;
         if let Some(entry) = self.ctx.vars.get(name) {
+            let (id, loans) = (entry.id, entry.loans.clone());
+            if entry.ty.is_linear() && self.lent.iter().any(|(_, lender)| *lender == id) {
+                let owner = name.clone();
+                return Err(self.at(s, TypeError::BorrowOutlivesOwner { owner }));
+            }
             if entry.demands_consumption() {
                 // A `let` only passes promises on; the others make one.
                 let makes_one = match entry.binding_form {
@@ -1535,6 +1604,9 @@ impl TypeChecker {
                     });
                 }
                 self.carried.extend(entry.promises.iter().cloned());
+            }
+            if may_hold_borrow(&self.resolve(&ty)) {
+                self.use_loans(s, &loans)?;
             }
         }
 
@@ -1624,7 +1696,9 @@ impl TypeChecker {
         body: &Expr,
     ) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
+        let lent_mark = self.lent.len();
         let value_ty = self.check(value)?;
+        let loans = self.lent.split_off(lent_mark);
         // The new binding takes over the promises of the value.
         let promises = self.carried.split_off(mark);
 
@@ -1663,6 +1737,7 @@ impl TypeChecker {
             .ctx
             .bind_scoped(name.clone(), resolved_ty, BindingForm::Let);
         self.ctx.set_promises(name, promises);
+        self.ctx.set_loans(name, loans);
         let body_ty = self.check(body);
         let entry = self.ctx.end_scope(name, shadowed);
         let body_ty = body_ty?;
@@ -1695,7 +1770,10 @@ impl TypeChecker {
         let shadowed = self
             .ctx
             .bind_scoped(param.clone(), param_ty.clone(), BindingForm::Param);
+        let used_mark = self.loans_used.len();
         let body_ty = self.check(body)?;
+        // The closure needs, at each call, every borrow that its body uses.
+        self.lent.extend_from_slice(&self.loans_used[used_mark..]);
 
         if let Some(entry) = self.ctx.end_scope(param, shadowed) {
             if entry.demands_consumption() && !entry.used {
@@ -1771,12 +1849,17 @@ impl TypeChecker {
 
         let ctx_after_cond = self.ctx.snapshot();
 
+        // Only one branch runs, so a borrow in the value of one is not
+        // needed while the other runs.
+        let lent_mark = self.lent.len();
         let then_ty = self.check(then_branch)?;
+        let then_loans = self.lent.split_off(lent_mark);
         let ctx_after_then = self.ctx.snapshot();
 
         self.ctx = ctx_after_cond;
 
         let else_ty = self.check(else_branch)?;
+        self.lent.extend(then_loans);
         let ctx_after_else = self.ctx.snapshot();
 
         self.unify(s, &then_ty, &else_ty)?;
@@ -1851,6 +1934,13 @@ impl TypeChecker {
                     .lookup(name)
                     .ok_or_else(|| self.at(s, TypeError::UnboundVariable(name.clone())))?
                     .clone();
+                if let Some(entry) = self.ctx.vars.get(name) {
+                    let mut loans = entry.loans.clone();
+                    if self.resolve(&ty).is_linear() {
+                        loans.push((name.clone(), entry.id));
+                    }
+                    self.use_loans(s, &loans)?;
+                }
                 Ok(Ty::Borrow {
                     inner: Box::new(ty),
                     mutable,
@@ -1929,7 +2019,9 @@ impl TypeChecker {
         body: &Expr,
     ) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
+        let lent_mark = self.lent.len();
         let value_ty = self.check(value)?;
+        let loans = self.lent.split_off(lent_mark);
         // `let!` makes the promise anew, under its own name. The promises
         // on parts of the value stay: `let!` can be met by a projection.
         let mut promises = self.carried.split_off(mark);
@@ -1951,6 +2043,7 @@ impl TypeChecker {
             .ctx
             .bind_scoped(name.clone(), value_ty.clone(), BindingForm::LetBang);
         self.ctx.set_promises(name, promises);
+        self.ctx.set_loans(name, loans);
         let body_ty = self.check(body)?;
 
         // let! bindings MUST be consumed — regardless of type. The entry
@@ -2077,7 +2170,9 @@ impl TypeChecker {
         right_body: &Expr,
     ) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
+        let lent_mark = self.lent.len();
         let scrutinee_ty = self.check(scrutinee)?;
+        let loans = self.lent.split_off(lent_mark);
         // The binders of the arms are must-use when they are linear, and
         // take over the promises on the payload.
         let promises = self.carried.split_off(mark);
@@ -2102,7 +2197,9 @@ impl TypeChecker {
                     self.ctx
                         .bind_scoped(left_var.clone(), *left.clone(), BindingForm::Param);
                 self.ctx.set_promises(left_var, payload(0));
+                self.ctx.set_loans(left_var, loans.clone());
                 let left_result_ty = self.check(left_body)?;
+                let left_loans = self.lent.split_off(lent_mark);
 
                 if let Some(entry) = self.ctx.end_scope(left_var, shadowed) {
                     if let Some(error) = self.binder_unused(s, left_var, &entry) {
@@ -2119,7 +2216,9 @@ impl TypeChecker {
                     self.ctx
                         .bind_scoped(right_var.clone(), *right.clone(), BindingForm::Param);
                 self.ctx.set_promises(right_var, payload(1));
+                self.ctx.set_loans(right_var, loans.clone());
                 let right_result_ty = self.check(right_body)?;
+                self.lent.extend(left_loans);
 
                 if let Some(entry) = self.ctx.end_scope(right_var, shadowed) {
                     if let Some(error) = self.binder_unused(s, right_var, &entry) {
@@ -2173,7 +2272,9 @@ impl TypeChecker {
         }
 
         let mark = self.carried.len();
+        let lent_mark = self.lent.len();
         let scrutinee_ty = self.check(scrutinee)?;
+        let loans = self.lent.split_off(lent_mark);
         // The binders of the arms are must-use when they are linear, and
         // take over the promises on what they bind. A pattern that looks
         // at a value uses it, for the other arms too: `| 0 => a | _ => b`.
@@ -2188,6 +2289,8 @@ impl TypeChecker {
 
         let mut arm_result_ty: Option<Ty> = None;
         let mut first_post_ctx: Option<Context> = None;
+        // Only one arm runs, as in `check_if`.
+        let mut arm_loans: Vec<Loan> = Vec::new();
 
         for arm in arms {
             self.ctx = ctx_after_scrutinee.clone();
@@ -2200,6 +2303,9 @@ impl TypeChecker {
                 }
             }
             self.share_out(s, &arm.pattern, &promises)?;
+            for name in &bound {
+                self.ctx.set_loans(name, loans.clone());
+            }
 
             if let Some(guard) = &arm.guard {
                 // A false guard gives the value to the next arm, and that
@@ -2207,7 +2313,10 @@ impl TypeChecker {
                 // the guard must leave each use-once binding as it found
                 // it: it can read or borrow one, not consume it.
                 let before = self.ctx.snapshot();
+                let mark = self.carried.len();
                 let guard_ty = self.check(guard)?;
+                // The guard's value picks the arm: that is its use.
+                self.carried.truncate(mark);
                 self.unify(guard.span, &Ty::Base(BaseTy::Bool), &guard_ty)?;
                 if let Some(name) = self.ctx.consumed_since(&before) {
                     return Err(self.at(guard.span, TypeError::GuardConsumesLinear(name)));
@@ -2215,6 +2324,7 @@ impl TypeChecker {
             }
 
             let body_ty = self.check(&arm.body)?;
+            arm_loans.extend(self.lent.split_off(lent_mark));
 
             for name in &bound {
                 if let Some(entry) = self.ctx.vars.get(name) {
@@ -2250,6 +2360,7 @@ impl TypeChecker {
         }
 
         self.ctx = first_post_ctx.expect("at least one arm processed");
+        self.lent.extend(arm_loans);
 
         self.check_exhaustiveness(s, arms, &scrutinee_ty)?;
 
@@ -2463,10 +2574,12 @@ impl TypeChecker {
         let mut result_ty = Ty::Base(BaseTy::Unit);
         for (i, expr) in exprs.iter().enumerate() {
             let mark = self.carried.len();
+            let lent_mark = self.lent.len();
             result_ty = self.check(expr)?;
             // The value of each statement but the last one is discarded.
             if i + 1 < exprs.len() {
                 self.no_promise_discarded(expr.span, mark)?;
+                self.lent.truncate(lent_mark);
             }
         }
         Ok(result_ty)
@@ -2799,11 +2912,14 @@ impl TypeChecker {
     ) -> Result<Ty, SpannedTypeError> {
         // Type check the body — its type is what the return clause receives
         let mark = self.carried.len();
+        let lent_mark = self.lent.len();
         let body_ty = self.check(body)?;
         let promises = self.carried[mark..].to_vec();
+        let loans = self.lent[lent_mark..].to_vec();
         if clauses.iter().any(|c| c.op.is_empty()) {
             // The return clause takes the value over.
             self.carried.truncate(mark);
+            self.lent.truncate(lent_mark);
         }
 
         // Find the return clause to determine the overall type
@@ -2818,6 +2934,7 @@ impl TypeChecker {
                         self.ctx
                             .bind_scoped(param.clone(), body_ty.clone(), BindingForm::Let);
                     self.ctx.set_promises(param, promises.clone());
+                    self.ctx.set_loans(param, loans.clone());
                     (param, shadowed)
                 });
                 let clause_ty = self.check(&clause.body)?;
@@ -3324,6 +3441,10 @@ fn check_fn(
 ) -> Result<Ty, SpannedTypeError> {
     let saved_ctx = tc.ctx.clone();
     let saved_unif = tc.next_unif;
+    // These name bindings of the last body.
+    tc.carried.clear();
+    tc.lent.clear();
+    tc.loans_used.clear();
 
     // A repeated parameter name would shadow the earlier
     // parameter for the whole body, so a linear earlier
@@ -3488,6 +3609,27 @@ fn passes_value_on(kind: &ExprKind) -> bool {
             | ExprKind::Fold { .. }
             | ExprKind::Unfold(_)
     )
+}
+
+/// If a value of type `ty` can have a borrow in it. The type of a closure
+/// does not say what it captured, and a type variable can stand for a
+/// borrow.
+fn may_hold_borrow(ty: &Ty) -> bool {
+    match ty {
+        Ty::Borrow { .. } | Ty::Fun { .. } | Ty::Effectful { .. } | Ty::Var(_) | Ty::Unif(_) => {
+            true
+        }
+        Ty::Base(_) | Ty::String(_) => false,
+        Ty::Ref { inner, .. }
+        | Ty::Region { inner, .. }
+        | Ty::ForAll { body: inner, .. }
+        | Ty::Mu { body: inner, .. }
+        | Ty::List(inner) => may_hold_borrow(inner),
+        Ty::Prod { left, right } | Ty::Sum { left, right } => {
+            may_hold_borrow(left) || may_hold_borrow(right)
+        }
+        Ty::Tuple(elems) => elems.iter().any(may_hold_borrow),
+    }
 }
 
 /// True when `ty` has a unification variable with no solution.
@@ -3712,6 +3854,54 @@ mod tests {
         let var = dummy_expr(ExprKind::Var("s".into()));
         let result2 = tc.check(&var);
         assert!(result2.is_ok(), "Variable should not be consumed by borrow");
+    }
+
+    #[test]
+    fn a_discarded_borrow_does_not_hold_its_owner() {
+        let mut tc = TypeChecker::new();
+        tc.ctx.enter_region("r".into());
+        tc.ctx
+            .extend("s".into(), Ty::String("r".into()), BindingForm::LetBang);
+        let var = || Box::new(dummy_expr(ExprKind::Var("s".into())));
+        let block = dummy_expr(ExprKind::Block(vec![
+            dummy_expr(ExprKind::Borrow {
+                inner: var(),
+                mutable: false,
+            }),
+            dummy_expr(ExprKind::Drop(var())),
+        ]));
+        assert!(tc.check(&block).is_ok());
+    }
+
+    #[test]
+    fn a_return_clause_takes_over_the_borrow() {
+        let var = |name: &str| Box::new(dummy_expr(ExprKind::Var(name.into())));
+        let check = |last: Expr| {
+            let mut tc = TypeChecker::new();
+            tc.ctx.enter_region("r".into());
+            tc.ctx
+                .extend("s".into(), Ty::String("r".into()), BindingForm::LetBang);
+            tc.check(&dummy_expr(ExprKind::Handle {
+                body: Box::new(dummy_expr(ExprKind::Borrow {
+                    inner: var("s"),
+                    mutable: false,
+                })),
+                clauses: vec![ephapax_syntax::HandlerClause {
+                    op: "".into(),
+                    params: vec!["x".into()],
+                    resume_mode: None,
+                    body: dummy_expr(ExprKind::Block(vec![
+                        dummy_expr(ExprKind::Drop(var("s"))),
+                        last,
+                    ])),
+                }],
+            }))
+        };
+        assert!(check(dummy_expr(ExprKind::Lit(Literal::I32(0)))).is_ok());
+        assert!(matches!(
+            err_kind(&check(dummy_expr(ExprKind::StringLen(var("x"))))),
+            Some(TypeError::BorrowOutlivesOwner { .. })
+        ));
     }
 
     #[test]

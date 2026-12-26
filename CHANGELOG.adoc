@@ -15,6 +15,11 @@ program is `+PromiseLost+`, and a must-use value thrown away as a statement
 or as a borrowed temporary is `+PromiseDiscarded+`, as is a projection or
 a pattern that leaves out a promised part (`+let! n = 5 in (n, 1).1+`). A `+let+` of a value
 with no promise can still be dropped. No mechanised proof covers the rule.
+
+Because `+drop+` now erases, a borrow used after its owner is used up would
+read a cleared string. That is now `+BorrowOutlivesOwner+`
+(`+let b = &s in (drop(s); String.len(b))+`). No mechanised proof covers
+this rule either.
 * *Erasure*: `+drop+` and `+String.concat+` overwrite the strings that they
 consume with zeros, and region exit overwrites everything that the region
 allocated. `+drop+` emitted no code for this before.

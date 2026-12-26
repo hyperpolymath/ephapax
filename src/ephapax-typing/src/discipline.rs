@@ -100,8 +100,16 @@
 //! |------|-------------|
 //! | A second use is an error when `demands_consumption()` holds (any `let!`) or the type is linear (an affine `let` of a linear value is at most once) | `Context::mark_used` via `CtxEntry::forbids_reuse` |
 //! | A closure body may not consume a restricted binding it captures (function types are unrestricted, so the closure could run twice) | `check_lambda` — `LinearCaptureConsumed` |
-//! | Dereferencing a borrow (or an unrestricted ref) of a linear value is an error (borrows are not loan-tracked) | `check_deref` — `CannotMoveOutOfBorrow` |
+//! | Dereferencing a borrow (or an unrestricted ref) of a linear value is an error | `check_deref` — `CannotMoveOutOfBorrow` |
+//! | A borrow cannot be used after its owner is used up, nor the owner used up while the same expression still needs the borrow | `use_loans` and `check_var` — `BorrowOutlivesOwner` |
 //! | Products, sums, tuples and lists are linear when any component is (conservative join; D5 may relax it) | `Ty::is_linear` |
+//!
+//! `TypeChecker::lent` lists the linear bindings that a borrow in the value
+//! of the current expression can borrow from, and a binding takes them over
+//! (`CtxEntry::loans`). `drop` erases a string, so without this rule a
+//! borrow would read a cleared one. The list is conservative: a call, or a
+//! closure, that can hold a borrow is taken to hold each one it was given.
+//! No mechanised proof covers this rule either.
 //!
 //! ## 4c. Scoping and shadowing (W0 follow-up)
 //!

@@ -169,6 +169,109 @@ fn a_let_bang_number_keeps_its_promise_too() {
     assert_accepted("fn main(): I32 =\n  let! x = 5 in let y = x + 1 in 0\n");
 }
 
+fn assert_borrow_outlives(src: &str) {
+    let err = error_of(src);
+    assert!(
+        matches!(&err, TypeError::BorrowOutlivesOwner { owner } if owner == "s"),
+        "expected BorrowOutlivesOwner(s), got {err:?}\n{src}"
+    );
+}
+
+/// `drop` erases, so a borrow must not be read after it.
+#[test]
+fn a_borrow_cannot_be_used_after_its_owner() {
+    for body in [
+        "let b = &s in (drop(s); String.len(b))",
+        "(drop(s); String.len(&s))",
+        "let b = &s in let c = b in (drop(s); String.len(c))",
+        "let! b = &s in (drop(s); String.len(b))",
+        "let b = &s in let t = s in (drop(t); String.len(b))",
+        "let b = &s in let n = String.len(s) in String.len(b)",
+        "let b = (&s, 1) in (drop(s); String.len(b.0))",
+        "let b = (&s, 1) in let (x, y) = b in (drop(s); String.len(x))",
+        "let b = &s in ((if true then drop(s) else drop(s)); String.len(b))",
+        "let b = (if true then &s else &s) in (drop(s); String.len(b))",
+        "let b = &s in (drop(s); let s = 1 in String.len(b))",
+        "let f = fn(x: I32) -> x + String.len(&s) in (drop(s); f(1))",
+    ] {
+        assert_borrow_outlives(&main_with(&format!("{S} {body}")));
+    }
+    assert_borrow_outlives(&main_with(
+        "let s = String.new@r(\"hi\") in let b = &s in (drop(s); String.len(b))",
+    ));
+    // The callee would hold the borrow and the owner at the same time.
+    assert_borrow_outlives(
+        "fn f(b: &String@r, s: String@r): I32 = (drop(s); String.len(b))\nfn main(): I32 =\n  region r {\n    let! s = String.new@r(\"hi\") in f(&s, s)\n  }\n",
+    );
+}
+
+#[test]
+fn a_borrow_can_be_used_before_its_owner_ends() {
+    for body in [
+        "let b = &s in let n = String.len(b) in (drop(s); n)",
+        "let n = String.len(&s) in let m = String.len(&s) in (drop(s); n + m)",
+        "let b = (&s, 1) in let n = b.1 in (drop(s); n)",
+        "let b = &s in if true then (let n = String.len(b) in (drop(s); n)) else (drop(s); 0)",
+        "let f = fn(x: I32) -> x + String.len(&s) in let n = f(1) in (drop(s); n)",
+        "(&s; (drop(s); 0))",
+    ] {
+        assert_accepted(&main_with(&format!("{S} {body}")));
+    }
+}
+
+/// Only one branch runs, so the borrow in one does not hold off the drop
+/// in the other.
+#[test]
+fn a_borrow_in_one_branch_does_not_stop_the_other() {
+    for body in [
+        "let! t = String.new@r(\"yo\") in let b = (if true then (drop(t); &s) else (drop(t); &s)) in let n = String.len(b) in (drop(s); n)",
+        "let s2 = String.new@r(\"yo\") in let b = (if true then &s2 else (drop(s2); &s)) in let n = 1 in (drop(s); n)",
+    ] {
+        assert_accepted(&main_with(&format!("{S} {body}")));
+    }
+}
+
+/// A borrow that can come from either branch needs both owners, and an owner
+/// that one branch uses up is gone after both.
+#[test]
+fn a_borrow_from_one_of_two_owners_needs_both() {
+    let t = "let t = String.new@r(\"yo\") in";
+    for body in [
+        "let b = (if true then &s else &t) in (drop(s); String.len(b))",
+        "let b = (if true then &t else &s) in (drop(s); String.len(b))",
+        "let b = (match 0 of | _ if true => &s | _ => &t end) in (drop(s); String.len(b))",
+        "let b = (match 0 of | _ if true => &t | _ => &s end) in (drop(s); String.len(b))",
+        "let b = (case inl[I32](1) of inl(x) -> &s inr(y) -> &t end) in (drop(s); String.len(b))",
+        "let b = (case inl[I32](1) of inl(x) -> &t inr(y) -> &s end) in (drop(s); String.len(b))",
+        "case inl[I32](&s) of inl(x) -> (drop(s); String.len(x)) inr(y) -> (drop(s); y) end",
+        "case inr[I32](&s) of inl(x) -> (drop(s); x) inr(y) -> (drop(s); String.len(y)) end",
+    ] {
+        assert_borrow_outlives(&main_with(&format!("{S} {t} {body}")));
+    }
+    for body in [
+        "let u = (if true then drop(s) else ()) in String.len(b)",
+        "let u = (if true then () else drop(s)) in String.len(b)",
+    ] {
+        assert_borrow_outlives(&main_with(&format!(
+            "let s = String.new@r(\"hi\") in let b = &s in {body}"
+        )));
+    }
+}
+
+/// A length is a number: it does not hold the borrow it was read through.
+#[test]
+fn a_number_read_through_a_borrow_does_not_hold_it() {
+    assert_accepted(&main_with(&format!("{S} String.len(&s) + (drop(s); 0)")));
+}
+
+/// The value of a guard is used to pick the arm.
+#[test]
+fn a_promise_in_a_guard_does_not_reach_the_result() {
+    assert_accepted(
+        "fn main(): I32 =\n  let y = match 0 of | _ if (let! b = true in b) => 1 | _ => 2 end in 0\n",
+    );
+}
+
 /// A number is not linear by its type, so only the promise protects it.
 #[test]
 fn taking_one_part_does_not_lose_the_promise_on_another() {

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MPL-2.0
+# Temporary: finds what stops Rust CI from starting. Remove before merge.
+name: Diag shared
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    uses: metadatastician/standards/.github/workflows/rust-ci-reusable.yml@be39f900665fb7c042c05d1165da018adc1860f4

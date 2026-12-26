@@ -10,6 +10,12 @@ workflows:
         - 'github/codeql-action@536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
     '.github/workflows/coq-build.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/diag-toolchain.yml':
+        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+    '.github/workflows/diag-cache.yml':
+        - 'swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'
+    '.github/workflows/diag-shared.yml':
+        - 'metadatastician/standards@be39f900665fb7c042c05d1165da018adc1860f4'
     '.github/workflows/ffi-seams.yml':
         - 'actions/checkout@v7.0.1'
         - 'mlugg/setup-zig@v2.2.1'

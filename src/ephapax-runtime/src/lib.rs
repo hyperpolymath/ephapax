@@ -132,14 +132,38 @@ pub unsafe extern "C" fn __ephapax_string_concat(
         len2 as usize,
     );
 
+    // Both operands are consumed, and their bytes are copied.
+    __ephapax_string_drop(h1);
+    __ephapax_string_drop(h2);
+
     // Create new handle
     __ephapax_string_new(new_data, new_len)
 }
 
-/// Drop a string handle (no-op with regions, memory freed on region exit)
+/// Overwrite `len` bytes at `ptr` with zeros. The writes are volatile, so
+/// the compiler cannot remove them as writes to memory that is not read.
+unsafe fn wipe(ptr: u32, len: u32) {
+    for i in 0..len {
+        core::ptr::write_volatile((ptr + i) as *mut u8, 0);
+    }
+}
+
+/// Drop a string: overwrite its bytes and its header with zeros. The
+/// memory is given back on region exit. Bytes outside the heap (a literal)
+/// belong to the program and stay.
+///
+/// # Safety
+///
+/// `handle` must be a valid string handle, and is dead after the call.
 #[no_mangle]
-pub extern "C" fn __ephapax_string_drop(_handle: StringHandle) {
-    // No-op: memory is managed by regions
+pub unsafe extern "C" fn __ephapax_string_drop(handle: StringHandle) {
+    let ptr = __ephapax_string_ptr(handle);
+    let len = __ephapax_string_len(handle);
+    let heap_end = core::ptr::read(layout::BUMP_PTR as *const u32);
+    if ptr >= layout::HEAP_START as u32 && ptr < heap_end && len <= heap_end - ptr {
+        wipe(ptr, len);
+    }
+    wipe(handle, 8);
 }
 
 // ============================================================================
@@ -309,6 +333,10 @@ pub unsafe extern "C" fn __ephapax_region_exit() -> u32 {
     // Decrement and read saved bump_ptr
     let new_sp = region_sp - 4;
     let saved_bump = core::ptr::read(new_sp as *const u32);
+
+    // Nothing that was allocated in the region stays in memory.
+    let bump_ptr = core::ptr::read(layout::BUMP_PTR as *const u32);
+    wipe(saved_bump, bump_ptr.saturating_sub(saved_bump));
 
     // Restore bump pointer (effectively frees all region allocations)
     core::ptr::write(layout::BUMP_PTR as *mut u32, saved_bump);

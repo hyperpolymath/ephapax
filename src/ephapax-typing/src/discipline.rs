@@ -24,13 +24,40 @@
 //!
 //! | Discipline | Rule | Enforced at |
 //! |------------|------|-------------|
-//! | **Affine** (`let`) | Unconsumed is OK (implicit drop) | `check_let` — no consumption check (lib.rs) |
+//! | **Affine** (`let`) | Unconsumed is OK (implicit drop), unless the value carries a promise (§1b) | `check_let` — `PromiseLost` (lib.rs) |
 //! | **Linear** (`let!`) | Must be consumed — error if not | `check_let_lin` — `!entry.used` → error (lib.rs) |
 //! | **Param** | Follows type: linear types must be consumed | `check_lambda`, `check_case` — `demands_consumption()` (lib.rs) |
 //!
 //! Note: `let!` enforces consumption for ALL types, not just linear types.
 //! Writing `let! x: I32 = 42 in ()` is an error. The programmer opted into
 //! exactly-once by choosing `let!`.
+//!
+//! ## 1b. The promise follows the value
+//!
+//! `let!` promises that its *value* is used exactly once. A move into a
+//! `let` uses up the old name, not the value, so the promise moves too:
+//! `let! s = v in let t = s in 0` is `PromiseLost`. A linear parameter
+//! makes the same promise.
+//!
+//! `TypeChecker::carried` lists the must-use bindings whose value can be in
+//! the value of the current expression, each with its place there
+//! (`Promise::path`). A binding takes them over (`CtxEntry::promises`). A
+//! projection or a pattern passes on the promises of the parts it keeps;
+//! to leave out a part that has one is `PromiseDiscarded`, also when the
+//! type of the part is not linear: `let! n = 5 in (n, 1).1`.
+//!
+//! The list is cut back when the value has a new owner, or when the result cannot
+//! hold it: a type that is not linear, unless the form only passes a value
+//! on (`passes_value_on`). A discarded statement or a borrowed temporary
+//! that carries a promise is `PromiseDiscarded`.
+//!
+//! This is conservative for calls: a linear result of `f(s)` carries the
+//! promise of `s`, because the signature does not say whether it holds `s`.
+//! It is permissive for a value that is not linear by type: to pass it to a
+//! function is a use, whatever the function does with it. An index into a
+//! list with a promised element is rejected, as the index is not known.
+//! No mechanised proof covers this rule. Coq `T_Let` requires that every
+//! `let` is consumed, so the formal model has no affine `let` yet.
 //!
 //! ## 2. Branch Agreement (if/case arms)
 //!
@@ -73,8 +100,16 @@
 //! |------|-------------|
 //! | A second use is an error when `demands_consumption()` holds (any `let!`) or the type is linear (an affine `let` of a linear value is at most once) | `Context::mark_used` via `CtxEntry::forbids_reuse` |
 //! | A closure body may not consume a restricted binding it captures (function types are unrestricted, so the closure could run twice) | `check_lambda` — `LinearCaptureConsumed` |
-//! | Dereferencing a borrow (or an unrestricted ref) of a linear value is an error (borrows are not loan-tracked) | `check_deref` — `CannotMoveOutOfBorrow` |
+//! | Dereferencing a borrow (or an unrestricted ref) of a linear value is an error | `check_deref` — `CannotMoveOutOfBorrow` |
+//! | A borrow cannot be used after its owner is used up, nor the owner used up while the same expression still needs the borrow | `use_loans` and `check_var` — `BorrowOutlivesOwner` |
 //! | Products, sums, tuples and lists are linear when any component is (conservative join; D5 may relax it) | `Ty::is_linear` |
+//!
+//! `TypeChecker::lent` lists the linear bindings that a borrow in the value
+//! of the current expression can borrow from, and a binding takes them over
+//! (`CtxEntry::loans`). `drop` erases a string, so without this rule a
+//! borrow would read a cleared one. The list is conservative: a call, or a
+//! closure, that can hold a borrow is taken to hold each one it was given.
+//! No mechanised proof covers this rule either.
 //!
 //! ## 4c. Scoping and shadowing (W0 follow-up)
 //!
@@ -107,7 +142,7 @@
 //!
 //! ```text
 //! BindingForm::LetBang → true   (always — this is the linear contract)
-//! BindingForm::Let     → false  (never — this is the affine contract)
+//! BindingForm::Let     → only when the value carries a promise (§1b)
 //! BindingForm::Param   → ty.is_linear()  (follows the type)
 //! ```
 //!

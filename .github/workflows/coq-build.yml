@@ -106,10 +106,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Install Coq 8.18 (noble apt)
+      - name: Install Coq and Agda (runner apt)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends coq
+          sudo apt-get install -y --no-install-recommends coq agda-bin
+
+      - name: Check experimental frame semantics in both Agda profiles
+        working-directory: formal/experiments/frames
+        run: bash check.sh
 
       - name: Coq version (provenance)
         run: |

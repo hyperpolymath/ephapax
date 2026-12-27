@@ -81,19 +81,42 @@ progress (safe {p = finish} h (child b st)) = move (leave refl)
 progress (safe {p = put x p} h st) = move alloc
 progress (safe {p = scope name p q} h st) = move enter
 
+-- Factor inversion through a total candidate target. The fallback on
+-- malformed inputs is never an operational transition. Only a Step
+-- derivation authorises a change of state.
+target : State → State
+target (run n i xs fs (put x p) k) = run n i (snoc xs x) fs p k
+target (run n i xs fs (scope name p q) k) =
+  run (suc n) n [] (frame i xs ∷ fs) p (back n q k)
+target (run n i xs (frame j ys ∷ fs) finish (back tag q k)) = run n j ys fs q k
+target s = s
+
+agrees : ∀ {s t} → s ⇒ t → target s ≡ t
+agrees alloc = refl
+agrees enter = refl
+agrees (leave _) = refl
+
+target-safe : ∀ {s} → Safe s → Safe (target s)
+target-safe (safe {p = finish} h root) = safe h root
+target-safe (safe {p = finish} h (child b st)) = safe (trans (grow b) h) st
+target-safe (safe {p = put x p} h st) = safe h st
+target-safe (safe {p = scope name p q} h st) = safe same (child h st)
+
+transfer : ∀ {s t} → s ≡ t → Safe s → Safe t
+transfer refl ok = ok
+
 preserve : ∀ {s t} → Safe s → s ⇒ t → Safe t
-preserve (safe h st) alloc = safe h st
-preserve (safe h st) enter = safe same (child h st)
-preserve (safe h (child b st)) (leave _) = safe (trans (grow b) h) st
+preserve ok step = transfer (agrees step) (target-safe ok)
 
 safety : ∀ {s t} → Safe s → s ⇒* t → Safe t
 safety ok done = ok
 safety ok (more x xs) = safety (preserve ok x) xs
 
+common : ∀ {s t u : State} → s ≡ t → s ≡ u → t ≡ u
+common refl refl = refl
+
 deterministic : ∀ {s t u} → s ⇒ t → s ⇒ u → t ≡ u
-deterministic alloc alloc = refl
-deterministic enter enter = refl
-deterministic (leave _) (leave _) = refl
+deterministic x y = common (agrees x) (agrees y)
 
 -- Compute a trace to the local return point. Even arbitrarily nested
 -- calls restore the entire caller heap, code and remaining tickets.
@@ -144,14 +167,46 @@ siblings a b name body with restore name body finish 1 0 (a ∷ b ∷ []) [] sto
 -- close its child. Arbitrary child contents are permitted.
 data Empty : Set where
 
+impossible : zero ≡ suc zero → Empty
+impossible ()
+
+Authorised : State → Set
+Authorised (run n i xs fs finish (back ticket q k)) = ticket ≡ i
+Authorised _ = zero ≡ zero
+
+check-step : ∀ {s t} → s ⇒ t → Authorised s
+check-step alloc = refl
+check-step enter = refl
+check-step (leave owner) = owner
+
+check-safe : ∀ {s} → Safe s → Authorised s
+check-safe (safe {p = finish} _ root) = refl
+check-safe (safe {p = finish} _ (child _ _)) = refl
+check-safe (safe {p = put _ _} _ _) = refl
+check-safe (safe {p = scope _ _ _} _ _) = refl
+
 wrong-ticket : ∀ {xs ys t} →
   run 2 1 xs (frame 0 ys ∷ []) finish (back 0 finish stop) ⇒ t → Empty
-wrong-ticket (leave ())
+wrong-ticket step = impossible (check-step step)
 
 wrong-ticket-unsafe : ∀ {xs ys} →
   Safe (run 2 1 xs (frame 0 ys ∷ []) finish (back 0 finish stop)) → Empty
-wrong-ticket-unsafe (safe _ ())
+wrong-ticket-unsafe ok = impossible (check-safe ok)
+
+supply : State → Nat
+supply (run n _ _ _ _ _) = n
+
+pred : Nat → Nat
+pred zero = zero
+pred (suc n) = n
+
+map-eq : ∀ {A : Set} (f : A → Nat) {x y} → x ≡ y → f x ≡ f y
+map-eq f refl = refl
+
+strict : ∀ n → suc n ≡ n → Empty
+strict zero ()
+strict (suc n) eq = strict n (map-eq pred eq)
 
 no-early-pop : ∀ {n i xs fs name p q k ys} →
   run n i xs fs (scope name p q) k ⇒ run n i ys fs q k → Empty
-no-early-pop ()
+no-early-pop {n} step = strict n (map-eq supply (agrees step))

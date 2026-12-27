@@ -38,6 +38,7 @@ Proof.
         -- apply T_Var_Unr_L1 with (u := false); reflexivity.
         -- apply T_Unit_L1.
   - apply T_Lam_L1_Affine with (u := false).
+    replace (@nil region_name) with (remove_first_L1 name [name]) at 2 by (simpl; rewrite String.eqb_refl; reflexivity).
     apply T_Region_L1 with (R_body := [name]); [simpl; auto | simpl; auto | simpl; auto |].
     apply T_I32_L1.
 Qed.

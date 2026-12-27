@@ -42,8 +42,8 @@ data _⇒_ : State → State → Set where
   enter : ∀ {n i xs fs name p q k} →
     run n i xs fs (scope name p q) k ⇒
     run (suc n) n [] (frame i xs ∷ fs) p (back n q k)
-  leave : ∀ {n i xs j ys fs q k} →
-    run n i xs (frame j ys ∷ fs) finish (back i q k) ⇒ run n j ys fs q k
+  leave : ∀ {n i xs j ys fs q k ticket} → ticket ≡ i →
+    run n i xs (frame j ys ∷ fs) finish (back ticket q k) ⇒ run n j ys fs q k
 
 data _⇒*_ : State → State → Set where
   done : ∀ {s} → s ⇒* s
@@ -77,14 +77,14 @@ data Progress (s : State) : Set where
 
 progress : ∀ {s} → Safe s → Progress s
 progress (safe {p = finish} h root) = final refl
-progress (safe {p = finish} h (child b st)) = move leave
+progress (safe {p = finish} h (child b st)) = move (leave refl)
 progress (safe {p = put x p} h st) = move alloc
 progress (safe {p = scope name p q} h st) = move enter
 
 preserve : ∀ {s t} → Safe s → s ⇒ t → Safe t
 preserve (safe h st) alloc = safe h st
 preserve (safe h st) enter = safe same (child h st)
-preserve (safe h (child b st)) leave = safe (trans (grow b) h) st
+preserve (safe h (child b st)) (leave _) = safe (trans (grow b) h) st
 
 safety : ∀ {s t} → Safe s → s ⇒* t → Safe t
 safety ok done = ok
@@ -93,7 +93,7 @@ safety ok (more x xs) = safety (preserve ok x) xs
 deterministic : ∀ {s t u} → s ⇒ t → s ⇒ u → t ≡ u
 deterministic alloc alloc = refl
 deterministic enter enter = refl
-deterministic leave leave = refl
+deterministic (leave _) (leave _) = refl
 
 -- Compute a trace to the local return point. Even arbitrarily nested
 -- calls restore the entire caller heap, code and remaining tickets.
@@ -107,7 +107,7 @@ execute (put x p) n i xs fs k with execute p n i (snoc xs x) fs k
 execute (scope name p q) n i xs fs k
   with execute p (suc n) n [] (frame i xs ∷ fs) (back n q k)
 ... | returns {n = m} inner with execute q m i xs fs k
-...   | returns rest = returns (more enter (chain inner (more leave rest)))
+...   | returns rest = returns (more enter (chain inner (more (leave refl) rest)))
 
 data Resumes (s : State) (i : Nat) (xs : Cells) (fs : List Frame)
              (q : Code) (k : Kont) : Set where
@@ -117,7 +117,7 @@ restore : ∀ name body q n i xs fs k →
   Resumes (run n i xs fs (scope name body q) k) i xs fs q k
 restore name body q n i xs fs k
   with execute body (suc n) n [] (frame i xs ∷ fs) (back n q k)
-... | returns inner = resumes (more enter (chain inner (more leave done)))
+... | returns inner = resumes (more enter (chain inner (more (leave refl) done)))
 
 -- Observable projection of the F2 continuation. It reads the two
 -- retained slots, ignoring any suffix, and reports a missing read.
@@ -146,7 +146,7 @@ data Empty : Set where
 
 wrong-ticket : ∀ {xs ys t} →
   run 2 1 xs (frame 0 ys ∷ []) finish (back 0 finish stop) ⇒ t → Empty
-wrong-ticket ()
+wrong-ticket (leave ())
 
 wrong-ticket-unsafe : ∀ {xs ys} →
   Safe (run 2 1 xs (frame 0 ys ∷ []) finish (back 0 finish stop)) → Empty

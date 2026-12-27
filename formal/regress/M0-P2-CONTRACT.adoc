@@ -30,7 +30,7 @@ reads, the exit step and universal failure of post-typing.
 The separate populated_location_loss theorem quantifies over both strings
 and any heap suffix. The existing expr_locs_valid predicate holds before
 that step and fails afterwards. The two references occupy slots 0 and 1.
-Source reachability remains open.
+M0.04b reaches this focus under a region and drop. Top-level reachability of the bare configuration remains open.
 
 == Regression families
 
@@ -45,6 +45,7 @@ The P2 witnesses already reside in the current _CoqProject. Preserve them unchan
 |M0.03a |regress/AffinePreservationCex.v |Same as M0.03 at each fixed modality (Affine included), with live-region controls |M3
 |M0.04 |regress/SurveyFamilies.v: ClosedCex |Closed-context counterexample rejected or preserved |M3
 |M0.04a |regress/PopulatedStoreCex.v |Same as M0.04 with two valid initial reads, both freed by historical step |M3
+|M0.04b |regress/ReachableExit.v |Preserve both allocated siblings across a same-name callback. Check the renamed callback returns unit. See link:../experiments/frames/README.md[X3 scope and limits]. |M3/M4
 |M0.05 |Counterexample_RegionShrink.v |Distinct runtime instances; no unrestricted shrink claim |M2
 |M0.06 |regress/EscapeCex.v |Reject escaping captured live reference before evaluation, or provide sound ownership semantics |M4
 |M0.07 |Counterexample_L2.v |Safe fresh-region substitution at a fixed function type |M4

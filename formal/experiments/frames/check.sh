@@ -19,8 +19,9 @@ for mode in cubical-compatible cubical; do
 module Wrong where
 open import FreshFrames
 open import Agda.Builtin.List
+open import Agda.Builtin.Equality
 bad : run 2 1 [] (frame 0 [] ∷ []) finish (back 0 finish stop) ⇒ run 2 0 [] [] finish stop
-bad = leave
+bad = leave refl
 NEG
     if agda "${flags[@]}" Wrong.agda > log 2>&1; then
       echo 'Wrong ticket was accepted' >&2

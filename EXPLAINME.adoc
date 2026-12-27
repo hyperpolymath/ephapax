@@ -404,6 +404,11 @@ from the fresh-region case; it is not full L2 preservation.
 with the residual expression untypable. `+populated_location_loss+` also proves loss of location validity for arbitrary contents and heap suffix. No source reachability or v2 soundness claim.
 Theory, ungraded; Agda correspondence pending.
 
+|Reachable collision (M0.04b) |checked in Coq
+|https://github.com/hyperpolymath/ephapax/actions/runs/52071273449[Coq 8.20.1, 488/488 closed]
+|formal/regress/ReachableExit.v (reachable_stuck and renamed_returns)
+|Closed Affine core source, empty heap. The X3 Agda fragment checks fresh frames independently. Theory, ungraded. Cross-prover bridge pending.
+
 |L1 preservation fails at each modality separately, Affine included |checked locally
 |Coq 8.18.0, all 24 modules; no-False gate 465/465, scanner self-tests 29/29 (2026-12-25)
 |`+formal/regress/AffinePreservationCex.v+`: `+preservation_l1_at_false+`, `+preservation_l1_affine_false+`

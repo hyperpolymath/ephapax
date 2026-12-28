@@ -17,3 +17,7 @@ ephapax-typing.workspace = true
 smol_str.workspace = true
 thiserror.workspace = true
 libloading = "0.8"
+zeroize.workspace = true
+
+[dev-dependencies]
+ephapax-parser.workspace = true

@@ -21,6 +21,7 @@ use smol_str::SmolStr;
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
+use zeroize::Zeroize;
 
 /// Runtime info for a single constructor: (position, total, arity).
 ///
@@ -322,9 +323,13 @@ impl Value {
 const TYPE_DEPTH: usize = 64;
 
 impl Drop for Value {
-    /// Free the parts with a loop. The default drop goes 1 native call
-    /// deeper for each part of a chain, and a long list is a long chain.
+    /// Erase the bytes of a string, and free the parts with a loop. The
+    /// default drop goes 1 native call deeper for each part of a chain, and
+    /// a long list is a long chain.
     fn drop(&mut self) {
+        if let Value::String { data, .. } = self {
+            data.zeroize();
+        }
         let mut parts = Vec::new();
         self.take_parts(&mut parts);
         while let Some(mut part) = parts.pop() {
@@ -1497,7 +1502,8 @@ impl Interpreter {
                     });
                 }
                 Ok(Value::String {
-                    data: format!("{d1}{d2}"),
+                    // One allocation: a string that grows leaves its old bytes.
+                    data: [d1.as_str(), d2.as_str()].concat(),
                     region: r1.clone(),
                 })
             }

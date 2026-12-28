@@ -57,8 +57,10 @@ it any more: when an operation uses it up, when it is thrown away, or when its
 `+let+` ends, also on a path that did not use it. If a borrow of it can still
 be in use, that is when the expression with the borrow ends. A region
 that returns a pair, a tuple, a sum, a list or a string moves that value out
-and erases the rest. (It kept all of its memory.) What a closure or a value of
-a recursive type keeps in memory is erased when `+main+` ends.
+and erases the rest. (It kept all of its memory.) What a closure keeps in
+memory is erased when `+main+` ends. The strings in a value of a recursive type
+are erased with that value; if a region returns one, the rest of the region is
+erased when `+main+` ends.
 Gate: `+src/ephapax-cli/tests/erase_at_end_of_life.rs+`.
 * *After a trap*: a module now exports `+__ephapax_wipe+`, which erases its heap.
 `+ephapax run+` calls it. *Any other host must call it* when a call into the
@@ -70,8 +72,10 @@ gave wrong results. There is no such limit now.
 * *Fixed*: a program could use 64 KiB of memory only. It now takes more when it
 needs it, up to the 16 MiB that the module declares.
 * *Not covered*: string literals (they are in the wasm file), a string given to
-an `+extern+` function (the host owns it; erased when its region ends), a value
-of a recursive type before `+main+` or its region ends, and the interpreter.
+an `+extern+` function (the host owns it; erased when its region ends).
+* *The interpreter* erases a string before it frees the memory of it. Gate:
+`+src/ephapax-interp/tests/erasure.rs+`. A string that `+main+` returns is in
+the output, and a string that escapes its region is in the error message.
 
 ==== v2 plan rungs E0 + E1 in the Rust implementation (2026-11-09)
 

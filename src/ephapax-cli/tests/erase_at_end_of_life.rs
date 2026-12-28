@@ -132,6 +132,79 @@ fn each_way_to_end_the_life_of_a_string() {
     }
 }
 
+/// [`JOINED`] for the surface language, which cannot join strings.
+const JOIN: &str = "join(String.new@r(\"TOP\"), String.new@r(\"SECRET\"))";
+
+/// Run a program with `data` declarations, which stops with a trap in its
+/// region. `$` is a joined string that nothing else has.
+fn left_of_data(data: &str, body: &str) -> Ended {
+    let src = format!(
+        "{data}\nfn main(): I32 = region r {{ let n = ({}) in n + [1][5] }}",
+        body.replace('$', JOIN)
+    );
+    let surface = ephapax_parser::parse_surface_module(&src, "t").unwrap_or_else(|e| {
+        panic!("{e:?}\n{src}");
+    });
+    let mut core = ephapax_desugar::desugar(&surface).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let join = "fn join(a: String@r, b: String@r): String@r = String.concat(a, b)";
+    core.decls.extend(parse_module(join, "t").unwrap().decls);
+    ephapax_typing::type_check_module(&core).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let ended = run_core(&src, &core);
+    assert_eq!(ended.result, None, "{src}");
+    ended
+}
+
+#[test]
+fn a_value_of_a_recursive_type() {
+    let list = "data L = Nil | Cons(String@r, L)";
+    let tree = "data T = Leaf | Node(T, (String@r, I32), T)";
+    let rose = "data R = One(String@r) | Rose(String@r, [R])";
+    let two = "data L = Nil | Cons(String@r, L)\ndata M = End | More(L, M, String@r)";
+    for (data, body) in [
+        (list, "let l = Nil in 1"),
+        (list, "let l = Cons($, Nil) in 1"),
+        (list, "(drop(Cons($, Cons($, Cons($, Nil)))); 1)"),
+        (list, "let! l = Cons($, Cons($, Nil)) in (drop(l); 1)"),
+        (list, "let l = Cons($, Nil) in if false then (drop(l); 1) else 2"),
+        (
+            list,
+            "match Cons($, Cons($, Nil)) of | Nil => 0 | Cons(s, t) => (drop(t); String.len(s)) end",
+        ),
+        (tree, "let t = Node(Node(Leaf, ($, 1), Leaf), ($, 2), Node(Leaf, ($, 3), Leaf)) in 1"),
+        (rose, "let t = Rose($, [Rose($, [One($)]), One($)]) in 1"),
+        (two, "let m = More(Cons($, Cons($, Nil)), More(Nil, End, $), $) in 1"),
+    ] {
+        let ended = left_of_data(data, body);
+        assert_eq!(count(&ended.memory, "TOPSECRET"), 0, "{data}\n{body}");
+    }
+}
+
+/// The memory that the wipe itself uses is the same for each chain.
+#[test]
+fn a_long_chain() {
+    let used = |n: usize, end: &str| {
+        let mut body = "let l0 = Nil in ".to_string();
+        for i in 0..n {
+            body += &format!("let l{} = Cons($, l{i}) in ", i + 1);
+        }
+        let ended = left_of_data("data L = Nil | Cons(String@r, L)", &(body + end));
+        let left = count(&ended.memory, "TOPSECRET");
+        (
+            left,
+            u32::from_le_bytes(ended.memory[..4].try_into().unwrap()),
+        )
+    };
+    let wipe = |n: usize| {
+        let (left, all) = used(n, "1");
+        assert_eq!(left, 0);
+        // A trap while the chain is still in use.
+        let (left, chain) = used(n, "[1][5]");
+        assert_eq!(left, n);
+        all - chain
+    };
+    assert_eq!(wipe(2), wipe(200));
+}
+
 /// `{ a; b }` of the surface language is a block. The core parser makes a
 /// `let _` of it, and the surface language cannot join strings, so this test
 /// puts the block in by hand.

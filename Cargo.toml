@@ -73,6 +73,7 @@ typed-wasm-verify = { git = "https://github.com/hyperpolymath/typed-wasm", rev =
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 smol_str = { version = "0.3", features = ["serde"] }
+zeroize = "1"
 thiserror = "2"
 wasm-encoder = "0.221"
 logos = "0.14"

@@ -820,11 +820,13 @@ dependencies = [
 name = "ephapax-interp"
 version = "0.1.0"
 dependencies = [
+ "ephapax-parser",
  "ephapax-syntax",
  "ephapax-typing",
  "libloading",
  "smol_str",
  "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]

@@ -26,6 +26,12 @@ branch or in a closure body could be taken for the owner of a later borrow.
 consume with zeros, and region exit overwrites everything that the region
 allocated. `+drop+` emitted no code for this before.
 `+ephapax-runtime+` does the same.
+* *Fixed*: `+__ephapax_init+` in `+ephapax-runtime+` trapped in each optimised
+build, as it wrote to address 0, and the heap was in the memory of Rust's
+stack. The state is now in variables, and the heap is new pages at the end of
+the memory. A panic without `+std+` was an endless loop, and is now a trap. The
+module `+layout+` is gone. Gate: `+src/ephapax-runtime/tests/wasm.rs+` (its own
+CI job).
 * *Fixed*: a region that returns a heap value (a pair, a list, a closure)
 gave the memory of that value back for reuse. Its memory now goes to the
 enclosing region.

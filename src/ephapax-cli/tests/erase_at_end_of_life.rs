@@ -74,12 +74,12 @@ fn heap(memory: &[u8]) -> &[u8] {
 }
 
 /// "TOPSECRET", which is in the memory at run time only.
-const SECRET: &str = "String.concat(String.new@r(\"TOP\"), String.new@r(\"SECRET\"))";
+const JOINED: &str = "String.concat(String.new@r(\"TOP\"), String.new@r(\"SECRET\"))";
 
 /// Run `body` in a region and stop with a trap in that region, so that only
 /// what was erased before the region ends is gone.
 fn left_at_a_trap(functions: &str, body: &str) -> Ended {
-    let body = body.replace('$', SECRET);
+    let body = body.replace('$', JOINED);
     let ended = run(&format!(
         "{functions}\nfn main(): I32 = region r {{ let n = ({body}) in n + [1][5] }}"
     ));
@@ -137,7 +137,7 @@ fn each_way_to_end_the_life_of_a_string() {
 /// puts the block in by hand.
 #[test]
 fn a_statement_of_a_block() {
-    let src = format!("fn main(): I32 = region r {{ ({SECRET}; [1][5]) }}");
+    let src = format!("fn main(): I32 = region r {{ ({JOINED}; [1][5]) }}");
     let mut core = parse_module(&src, "t").unwrap();
     let Decl::Fn { body, .. } = &mut core.decls[0] else {
         panic!("{src}")
@@ -173,7 +173,7 @@ fn nothing_is_left_when_main_ends() {
         "let g = region r { let s = $ in let n = String.len(&s) in fn(x: I32) -> x + n } in g(1)",
         "let p = region r { let s = $ in let n = String.len(&s) in (n, 1) } in p.0 + p.1",
     ] {
-        let src = format!("fn main(): I32 = {}", body.replace('$', SECRET));
+        let src = format!("fn main(): I32 = {}", body.replace('$', JOINED));
         let ended = run(&src);
         assert_eq!(ended.result, Some(10), "{src}");
         assert!(heap(&ended.memory).iter().all(|b| *b == 0), "{src}");

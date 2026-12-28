@@ -251,3 +251,59 @@ fn a_recursive_function_that_gives_back_a_binder() {
         accepted(src);
     }
 }
+
+/// The result of a function that is known by its type only can hold any one
+/// of its arguments, so it holds the promises of all of them.
+#[test]
+fn an_unknown_function_gives_back_any_of_its_arguments() {
+    let relay = |call: &str| {
+        format!(
+            "fn relay(f: String@r -> String@r -> String@r, a: String@r, b: String@r): String@r = \
+             {call}\n\
+             fn first(x: String@r, y: String@r): String@r = let _ = drop(y) in x\n\
+             fn second(x: String@r, y: String@r): String@r = let _ = drop(x) in y\n"
+        )
+    };
+    for call in ["f(a, b)", "f(a)(b)", "let g = f(a) in g(b)"] {
+        for f in ["first", "second"] {
+            for (a, b) in [("let!", "let"), ("let", "let!"), ("let!", "let!")] {
+                let main = |body: &str| {
+                    format!(
+                        "{}fn main(): I32 = region r {{ {a} a = String.new@r(\"a\") in \
+                         {b} b = String.new@r(\"b\") in {body} }}",
+                        relay(call)
+                    )
+                };
+                let lost = check(&main(&format!("let c = relay({f}, a, b) in 1")));
+                assert!(
+                    matches!(lost, Err(TypeError::PromiseLost { .. })),
+                    "{call}, {f}, {a}, {b}: {lost:?}"
+                );
+                accepted(&main(&format!("String.len(relay({f}, a, b))")));
+            }
+        }
+    }
+}
+
+/// The marks of a constant can be known only after a constant that uses it
+/// was checked.
+#[test]
+fn a_constant_that_names_a_constant() {
+    accepted(
+        "fn make(): I32 -> I32 = fn(x: I32) -> x\n\
+         let f = make()\n\
+         let g = f\n\
+         let h = g\n\
+         fn main(): I32 = let! a = 1 in h(a)",
+    );
+    let lost = check(
+        "fn make(): I32 -> I32 = fn(x: I32) -> 1\n\
+         let f = make()\n\
+         let g = f\n\
+         fn main(): I32 = let! a = 1 in g(a)",
+    );
+    assert!(
+        matches!(lost, Err(TypeError::PromiseNotKept { .. })),
+        "{lost:?}"
+    );
+}

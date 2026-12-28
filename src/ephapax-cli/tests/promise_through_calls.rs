@@ -374,3 +374,46 @@ fn many_lambdas_inside_each_other() {
     accepted(&nested("v59"));
     assert!(check(&nested("true + 1")).is_err());
 }
+
+/// The places of `x` in the result of `f` are the same two in each round,
+/// in another order. The search for the marks never ended.
+#[test]
+fn a_recursive_function_that_swaps_its_result() {
+    let src = "fn swap(p: (I32, I32)): (I32, I32) = match p of | (a, b) => (b, a) end\n\
+        fn f(n: I32, x: I32): (I32, I32) = if n > 0 then swap(f(n - 1, x)) else (x, 0)\n\
+        fn main(): I32 = let! a = 1 in";
+    let (done, result) = std::sync::mpsc::channel();
+    let all = format!("{src} match f(1, a) of | (p, q) => p + q end");
+    std::thread::spawn(move || done.send(check(&all)));
+    let wait = std::time::Duration::from_secs(60);
+    assert_eq!(result.recv_timeout(wait), Ok(Ok(())));
+    rejected(&format!("{src} f(1, a).0"), ("discarded", "a"));
+}
+
+/// A name that a pattern binds is strict in the function only.
+#[test]
+fn a_function_that_gives_back_a_name_of_a_pattern() {
+    let check = |src: &str| {
+        let core = ephapax_parser::parse_module(src, "t").unwrap_or_else(|e| panic!("{e:?}"));
+        type_check_module(&core).map_err(|e| e.error)
+    };
+    let f = "fn f(s: String@r): String@r = match s of | x => x end\n\
+             fn main(): I32 = region r {";
+    let new = "String.new@r(\"a\")";
+    assert_eq!(check(&format!("{f} let t = f({new}) in 0 }}")), Ok(()));
+    let lost = check(&format!("{f} let! u = {new} in let t = f(u) in 0 }}"));
+    assert!(
+        matches!(lost, Err(TypeError::PromiseLost { .. })),
+        "{lost:?}"
+    );
+}
+
+#[test]
+fn a_promised_unit_value_in_a_pair() {
+    let main = "fn main(): () = let! u = () in id((u, 1)).0";
+    accepted(&format!("fn id(p: ((), I32)): ((), I32) = p\n{main}"));
+    rejected(
+        &format!("fn id(p: ((), I32)): ((), I32) = ((), p.1)\n{main}"),
+        ("not kept", "u"),
+    );
+}

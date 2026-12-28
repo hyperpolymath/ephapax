@@ -286,7 +286,7 @@ pub enum BindingForm {
 }
 
 /// One step from a value to a part of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Step {
     /// The component of a pair or a tuple with this index.
     Part(usize),
@@ -420,6 +420,9 @@ impl Body {
                 out.push(p.path.clone());
             }
         }
+        // Marks are the same when they have the same places, or a function
+        // that calls itself and swaps two of them never ends `find_marks`.
+        out.sort();
         out
     }
 
@@ -439,22 +442,17 @@ impl Body {
             (name.clone(), kept)
         });
         let kept = kept.collect();
-        let own = |p: &Promise| match &p.from {
-            Some((id, _)) => !self.params.contains(id),
-            None => true,
-        };
+        // One with a `from` belongs to a parameter, or to a name that a
+        // pattern binds. Both are strict in this body only.
         // The id of a binding in the body is another one at each check, and
         // `find_marks` ends when the marks are the same as before.
         let mut gives: Vec<Promise> = Vec::new();
-        for p in self.promises.iter().filter(|p| own(p)) {
-            let p = Promise {
-                from: None,
-                ..p.clone()
-            };
-            if !gives.contains(&p) {
-                gives.push(p);
+        for p in self.promises.iter().filter(|p| p.from.is_none()) {
+            if !gives.contains(p) {
+                gives.push(p.clone());
             }
         }
+        gives.sort_by(|p, q| (&p.origin, &p.path).cmp(&(&q.origin, &q.path)));
         Marks {
             given: 0,
             params: kept,
@@ -4368,8 +4366,8 @@ fn parts_of(ty: &Ty) -> Vec<(Step, &Ty)> {
 }
 
 /// Every place in a value of type `ty` that can have a promise, and if the
-/// type there is a type variable. A unit value inside another value is not
-/// one: `| Nil => ...` could not say that it uses it. The places in a recursive type are those
+/// type there is a type variable. A unit value that is all there is in one side
+/// of a sum is not one: `| Nil => ...` could not say that it uses it. The places in a recursive type are those
 /// up to the first value of the same type in it.
 fn places(ty: &Ty) -> Vec<(Vec<Step>, bool)> {
     places_for(ty, |_| true)
@@ -4404,7 +4402,8 @@ fn places_for(ty: &Ty, wanted: fn(&Ty) -> bool) -> Vec<(Vec<Step>, bool)> {
             out.push(inside());
         }
         let variable = !again && matches!(ty, Ty::Var(_) | Ty::Unif(_));
-        if at.is_empty() || *ty != Ty::Base(BaseTy::Unit) {
+        let nothing = *ty == Ty::Base(BaseTy::Unit) && matches!(at.last(), Some(Step::Side(_)));
+        if !nothing {
             out.push((at.to_vec(), variable));
         }
         for (step, ty) in parts_of(ty) {

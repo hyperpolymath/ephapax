@@ -142,6 +142,10 @@ jobs:
           coq_makefile -f _CoqProject -o build.mk
           make -f build.mk
 
+      - name: Recompute the let and let! verdicts that the Rust test uses
+        working-directory: formal/experiments/promise
+        run: bash verdicts.sh --check
+
       - name: No-False gate (D0/D0b, owner-ratified 2026-11-05)
         working-directory: formal
         # Comment-aware token scan, kernel-bypass scan, a Print Assumptions

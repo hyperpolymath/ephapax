@@ -25,6 +25,7 @@ Counterexample_L2_nested.v
 L4.v
 Promise.v
 PromiseOld.v
+PromiseCheck.v
 regress/SurveyFamilies.v
 regress/EscapeCex.v
 regress/L2Comp.v

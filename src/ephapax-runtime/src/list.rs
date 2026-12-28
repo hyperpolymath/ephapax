@@ -36,7 +36,10 @@ pub unsafe extern "C" fn __ephapax_list_new(initial_capacity: u32) -> ListHandle
     };
 
     // Allocate: header (8 bytes) + elements (capacity * 4 bytes)
-    let total_size = 8 + (capacity * 4);
+    let total_size = capacity
+        .checked_mul(4)
+        .and_then(|size| size.checked_add(8))
+        .unwrap_or_else(|| super::out_of_memory());
     let handle = super::__ephapax_bump_alloc(total_size);
 
     // Write capacity
@@ -127,7 +130,7 @@ pub unsafe extern "C" fn __ephapax_list_append(handle: ListHandle, value: i32) -
         ((1i64) << 32) | (handle as i64)
     } else {
         // Need to resize - allocate new list with 2x capacity
-        let new_capacity = capacity * 2;
+        let new_capacity = capacity.saturating_mul(2);
         let new_handle = __ephapax_list_new(new_capacity);
 
         // Copy existing elements

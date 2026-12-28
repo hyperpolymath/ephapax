@@ -941,6 +941,9 @@ dependencies = [
 [[package]]
 name = "ephapax-runtime"
 version = "0.1.0"
+dependencies = [
+ "wasmtime",
+]
 
 [[package]]
 name = "ephapax-stdlib"

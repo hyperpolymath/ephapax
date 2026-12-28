@@ -409,6 +409,11 @@ Theory, ungraded; Agda correspondence pending.
 |formal/regress/ReachableExit.v (reachable_stuck and renamed_returns)
 |Closed Affine core source, empty heap. The X3 Agda fragment checks fresh frames independently. Theory, ungraded. Cross-prover bridge pending.
 
+|A finished run of a closed program cannot lose a `+let!+` value silently |checked locally
+|Coq 8.18.0, no-False gate 577/577; Agda 2.6.3, `+--cubical-compatible+` and `+--cubical+` (2026-12-28)
+|`+formal/Promise.v+` (`+no_silent_loss+`, `+simple_in_finer+`), `+formal/PromiseOld.v+`, `+formal/experiments/promise/Promise.agda+`
+|A new judgment over a small language: no regions, borrows, effects, recursion or lists. The Rust checker does not implement it. See link:formal/experiments/promise/README.md[the limits]. Theory, ungraded. Cross-prover match made by hand.
+
 |L1 preservation fails at each modality separately, Affine included |checked locally
 |Coq 8.18.0, all 24 modules; no-False gate 465/465, scanner self-tests 29/29 (2026-12-25)
 |`+formal/regress/AffinePreservationCex.v+`: `+preservation_l1_at_false+`, `+preservation_l1_affine_false+`

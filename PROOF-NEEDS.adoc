@@ -209,6 +209,10 @@ bound type is untypable). Regressions only; v2 rung P5 restates them.
 |link:formal/experiments/frames/README.md[Trace and proof boundaries]
 |Theory, ungraded. ReachableExit.v supplies the historical Affine trace. FreshFrames.agda addresses progress, preservation and restoration for a restricted local language. Translation of callbacks, segmented heap correspondence and the destructive continuation remain open.
 
+|Flexible `+let+` and strict `+let!+` in one judgment (2026-12-28)
+|link:formal/experiments/promise/README.md[Statements and limits]
+|Theory, ungraded. Promise.agda and Promise.v state the same theorems, matched by hand. Open: regions, borrows, effects, recursion and lists; progress and preservation; a differential test against the Rust checker; a recorded reconciliation of the two provers.
+
 |Pinned legacy counterexample + L1 positive regression
 |`+formal/Counterexample.v+` |6 Qed in total: three lemmas establish the
 legacy counterexample; `+preservation_false+` refutes `+preservation_stmt+`; `+t_loc_l1_R_preserving+` supports the L1 argument;

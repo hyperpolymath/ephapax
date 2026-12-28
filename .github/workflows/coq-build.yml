@@ -115,6 +115,10 @@ jobs:
         working-directory: formal/experiments/frames
         run: bash check.sh
 
+      - name: Check the let and let! judgment in both Agda profiles
+        working-directory: formal/experiments/promise
+        run: bash check.sh
+
       - name: Coq version (provenance)
         run: |
           coqc --version

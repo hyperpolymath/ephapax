@@ -16,12 +16,12 @@ jobs:
   mirror:
     uses: metadatastician/standards/.github/workflows/mirror-reusable.yml@be39f900665fb7c042c05d1165da018adc1860f4
     # Named secrets only; `secrets: inherit` forwards every secret (standards#1108 §6b).
+    # SourceHut and Disroot are off: their keys are deliberately not passed, so
+    # those two jobs skip with a notice and push nothing.
     secrets:
       GITLAB_SSH_KEY: ${{ secrets.GITLAB_SSH_KEY }}
       BITBUCKET_SSH_KEY: ${{ secrets.BITBUCKET_SSH_KEY }}
       CODEBERG_SSH_KEY: ${{ secrets.CODEBERG_SSH_KEY }}
-      SOURCEHUT_SSH_KEY: ${{ secrets.SOURCEHUT_SSH_KEY }}
-      DISROOT_SSH_KEY: ${{ secrets.DISROOT_SSH_KEY }}
       GITEA_SSH_KEY: ${{ secrets.GITEA_SSH_KEY }}
       RADICLE_KEY: ${{ secrets.RADICLE_KEY }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

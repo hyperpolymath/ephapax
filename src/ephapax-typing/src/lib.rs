@@ -318,6 +318,9 @@ struct Promise {
     /// For the promise of a function parameter: its [`CtxEntry::id`], and
     /// the place in the argument that the promise was on.
     from: Option<(u64, Vec<Step>)>,
+    /// The value is known to be linear, so it can only be where there is
+    /// room for a linear value, see [`has_room`].
+    linear: bool,
 }
 
 impl Promise {
@@ -326,6 +329,15 @@ impl Promise {
         Self {
             path,
             ..self.clone()
+        }
+    }
+
+    /// The promise on the argument `i`, which has type `param`, now held by
+    /// the function.
+    fn held(&self, i: usize, param: &Ty) -> Self {
+        Self {
+            linear: self.path.is_empty() && param.is_linear(),
+            ..self.moved([&[Step::Part(i)], &self.path[..]].concat())
         }
     }
 }
@@ -1805,6 +1817,9 @@ impl TypeChecker {
     /// The type of the variable `name`, which this marks as used. A generic
     /// function gets fresh type arguments, recorded for the node `id`.
     fn check_var(&mut self, s: Span, id: ExprId, name: &Var) -> Result<Ty, SpannedTypeError> {
+        // Also when it has no marks, or is not there: a constant can get
+        // them, or its type, in a later round.
+        self.asked.insert(name.clone());
         let ty = self
             .ctx
             .lookup(name)
@@ -1831,13 +1846,12 @@ impl TypeChecker {
                         origin: name.clone(),
                         path: Vec::new(),
                         from: is_param.then(|| (id, Vec::new())),
+                        linear: false,
                     });
                 }
                 self.carried.extend(entry.promises.iter().cloned());
             }
             self.marks = entry.marks.clone();
-            // Without marks too: a constant can get them in a later round.
-            self.asked.insert(name.clone());
             if may_hold_borrow(&self.resolve(&ty)) {
                 self.use_loans(s, &loans)?;
             }
@@ -2001,9 +2015,15 @@ impl TypeChecker {
         let known = self.resolve(param_ty);
         let kept = match self.lambdas.get(&id) {
             Some((ty, kept)) if *ty == known => kept.clone(),
-            _ => self.promises_kept(&known, 0, |tc, on| {
-                tc.lambda_body(s, param, param_ty, body, on)
-            }),
+            _ => {
+                // First without a promise, which fills `lambdas` for the
+                // lambdas in the body. The search below then goes through
+                // each of them once, also when their bodies refuse it.
+                self.attempt(|tc| tc.lambda_body(s, param, param_ty, body, &[]).map(drop))?;
+                self.promises_kept(&known, 0, |tc, on| {
+                    tc.lambda_body(s, param, param_ty, body, on)
+                })
+            }
         };
         let body = self.lambda_body(s, param, param_ty, body, &[])?;
         // Only when the body is right: the search for `kept` takes any
@@ -2092,6 +2112,7 @@ impl TypeChecker {
             origin: name.clone(),
             path: place.clone(),
             from: Some((id, place.clone())),
+            linear: false,
         };
         self.ctx
             .set_promises(name, on.iter().map(promise).collect());
@@ -2199,7 +2220,9 @@ impl TypeChecker {
             _ => matches!(ret, Ty::Fun { .. }),
         };
         match marks {
-            Some(marks) if !marks.no_body => self.pass_promises(s, func, marks, held, given)?,
+            Some(marks) if !marks.no_body => {
+                self.pass_promises(s, func, &self.resolve(&param), marks, held, given)?
+            }
             marks => self.pass_unseen(s, &param, &ret, marks, held, given)?,
         }
         let result = self.carried.split_off(mark);
@@ -2217,6 +2240,7 @@ impl TypeChecker {
         &mut self,
         s: Span,
         func: &Expr,
+        param: &Ty,
         marks: Arc<Marks>,
         mut held: Vec<Promise>,
         given: Vec<Promise>,
@@ -2234,8 +2258,7 @@ impl TypeChecker {
                 };
                 return Err(self.at(s, error));
             }
-            let place = [&[Step::Part(i)], &promise.path[..]].concat();
-            held.push(promise.moved(place));
+            held.push(promise.held(i, param));
         }
         if i + 1 < marks.params.len() {
             self.carried.extend(held);
@@ -2260,6 +2283,7 @@ impl TypeChecker {
                 origin,
                 path: promise.path.clone(),
                 from: None,
+                linear: false,
             });
         }
         self.marks = marks.result.clone();
@@ -2278,7 +2302,8 @@ impl TypeChecker {
         held: Vec<Promise>,
         given: Vec<Promise>,
     ) -> Result<(), SpannedTypeError> {
-        let linear = self.resolve(param).is_linear();
+        let param = self.resolve(param);
+        let linear = param.is_linear();
         if marks.is_none() {
             if let Some(promise) = given.iter().find(|p| !linear || !p.path.is_empty()) {
                 let origin = promise.origin.clone();
@@ -2288,15 +2313,19 @@ impl TypeChecker {
         if matches!(ret, Ty::Fun { .. }) {
             // The call goes on: the function holds this argument too.
             self.carried.extend(held);
-            let first = |p: &Promise| p.moved([&[Step::Part(0)], &p.path[..]].concat());
-            self.carried.extend(given.iter().map(first));
+            self.carried.extend(given.iter().map(|p| p.held(0, &param)));
         } else if marks.is_none() || ret.is_linear() || has_unif(ret) {
             // Each value can be in the result, at any place that has room:
-            // nothing says which argument the function gives back.
-            let has_room = ret.is_linear() || has_unif(ret);
-            let given = given.iter().filter(|_| has_room);
-            for promise in given.chain(&held) {
-                for (path, _) in places(ret) {
+            // nothing says which argument the function gives back. (An
+            // `extern` function keeps them, unless its result is linear.)
+            let given: Vec<_> = given.iter().map(|p| p.held(0, &param)).collect();
+            for promise in given.iter().chain(&held) {
+                let room = if promise.linear {
+                    has_room
+                } else {
+                    |_: &Ty| true
+                };
+                for (path, _) in places_for(ret, room) {
                     self.carried.push(promise.moved(path));
                 }
             }
@@ -2410,6 +2439,7 @@ impl TypeChecker {
     ) -> Result<Ty, SpannedTypeError> {
         match &inner.kind {
             ExprKind::Var(name) => {
+                self.asked.insert(name.clone());
                 let ty = self
                     .ctx
                     .lookup(name)
@@ -4049,6 +4079,9 @@ struct Rounds {
     changed: HashSet<Var>,
     /// The names with new marks in this round.
     new: HashSet<Var>,
+    /// The constants with an error at their last check. It can come from
+    /// marks that are not right yet.
+    failed: HashMap<Var, SpannedTypeError>,
 }
 
 impl Rounds {
@@ -4069,10 +4102,16 @@ impl Rounds {
     ) -> Result<(), SpannedTypeError> {
         let old = tc.ctx.vars.get(name).and_then(|e| e.marks.clone());
         tc.asked.clear();
-        check_const(tc, name, ty, value)?;
+        let error = tc.attempt(|tc| check_const(tc, name, ty, value)).err();
         self.asked
             .insert(name.clone(), std::mem::take(&mut tc.asked));
-        if tc.ctx.vars[name].marks != old {
+        if let Some(error) = error {
+            self.failed.insert(name.clone(), error);
+            return Ok(());
+        }
+        check_const(tc, name, ty, value)?;
+        let failed = self.failed.remove(name).is_some();
+        if failed || tc.ctx.vars[name].marks != old {
             self.new.insert(name.clone());
         }
         Ok(())
@@ -4144,7 +4183,12 @@ fn find_marks(tc: &mut TypeChecker, module: &Module) -> Result<(), SpannedTypeEr
             }
         }
         if rounds.new.is_empty() {
-            return Ok(());
+            // The first one: a constant after it can fail because of it.
+            let failed = module.decls.iter().find_map(|decl| match decl {
+                Decl::Const { name, .. } => rounds.failed.remove(name),
+                _ => None,
+            });
+            return failed.map_or(Ok(()), Err);
         }
         rounds.changed = std::mem::take(&mut rounds.new);
         // A function often comes after those that it calls: the first round
@@ -4359,19 +4403,30 @@ fn parts_of(ty: &Ty) -> Vec<(Step, &Ty)> {
 /// one: `| Nil => ...` could not say that it uses it. The places in a recursive type are those
 /// up to the first value of the same type in it.
 fn places(ty: &Ty) -> Vec<(Vec<Step>, bool)> {
-    fn walk(ty: &Ty, at: &[Step], bound: &mut Vec<SmolStr>, out: &mut Vec<(Vec<Step>, bool)>) {
+    places_for(ty, |_| true)
+}
+
+/// Those of [`places`] where the type is `wanted`. If a part of a type is,
+/// the type itself must be too.
+fn places_for(ty: &Ty, wanted: fn(&Ty) -> bool) -> Vec<(Vec<Step>, bool)> {
+    type Bound = Vec<SmolStr>;
+    type Out = Vec<(Vec<Step>, bool)>;
+    fn walk(ty: &Ty, wanted: fn(&Ty) -> bool, at: &[Step], bound: &mut Bound, out: &mut Out) {
+        if !wanted(ty) {
+            return;
+        }
         let inside = || ([at, &[Step::Inside]].concat(), false);
         match ty {
             // `fold` adds no step.
             Ty::Mu { var, body } => {
                 out.push(inside());
                 bound.push(var.clone());
-                walk(body, at, bound, out);
+                walk(body, wanted, at, bound, out);
                 bound.pop();
                 return;
             }
             Ty::ForAll { body: inner, .. } | Ty::Region { inner, .. } => {
-                return walk(inner, at, bound, out);
+                return walk(inner, wanted, at, bound, out);
             }
             _ => {}
         }
@@ -4384,11 +4439,11 @@ fn places(ty: &Ty) -> Vec<(Vec<Step>, bool)> {
             out.push((at.to_vec(), variable));
         }
         for (step, ty) in parts_of(ty) {
-            walk(ty, &[at, &[step]].concat(), bound, out);
+            walk(ty, wanted, &[at, &[step]].concat(), bound, out);
         }
     }
     let mut out = Vec::new();
-    walk(ty, &[], &mut Vec::new(), &mut out);
+    walk(ty, wanted, &[], &mut Vec::new(), &mut out);
     out
 }
 
@@ -4509,6 +4564,24 @@ pub fn may_hold_borrow(ty: &Ty) -> bool {
             may_hold_borrow(left) || may_hold_borrow(right)
         }
         Ty::Tuple(elems) => elems.iter().any(may_hold_borrow),
+    }
+}
+
+/// If a value of type `ty` can have a linear value in it. The type of a
+/// function does not say what it holds, and a type variable can stand for
+/// any type.
+fn has_room(ty: &Ty) -> bool {
+    match ty {
+        Ty::Fun { .. } | Ty::Effectful { .. } | Ty::Var(_) | Ty::Unif(_) => true,
+        Ty::Base(_) | Ty::Borrow { .. } => false,
+        Ty::String(_) => true,
+        Ty::Ref { inner, .. }
+        | Ty::Region { inner, .. }
+        | Ty::ForAll { body: inner, .. }
+        | Ty::Mu { body: inner, .. }
+        | Ty::List(inner) => ty.is_linear() || has_room(inner),
+        Ty::Prod { left, right } | Ty::Sum { left, right } => has_room(left) || has_room(right),
+        Ty::Tuple(elems) => elems.iter().any(has_room),
     }
 }
 

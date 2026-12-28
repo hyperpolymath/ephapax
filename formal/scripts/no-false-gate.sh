@@ -84,10 +84,11 @@ done
 { echo "From Ephapax Require $MODS."; sed 's/.*/Print Assumptions &./' "$NAMES"; } > "$WORK/census.v"
 coqtop -quiet -R . Ephapax < "$WORK/census.v" > "$WORK/census.out" 2>&1 || true
 closed=$(grep -c 'Closed under the global context' "$WORK/census.out" || true)
-if grep -qE '^Axioms:|Error' "$WORK/census.out"; then
+# Not anchored: coqtop prints its prompt before most results ("Coq < Axioms:").
+if grep -qE 'Axioms:|Error' "$WORK/census.out"; then
   # Through a file, not a pipe: head closing a pipe early would kill grep, and
   # pipefail would then end the gate before it prints its verdict.
-  grep -nE -B3 -A8 '^Axioms:|Error' "$WORK/census.out" > "$WORK/census.bad"
+  grep -nE -B3 -A8 'Axioms:|Error' "$WORK/census.out" > "$WORK/census.bad"
   head -80 "$WORK/census.bad"
   echo "no-False gate [3]: a named result depends on an assumption, or coqtop errored -> FAIL"; fail=1
 fi
@@ -119,7 +120,9 @@ if grep -q 'Ephapax\.' "$WORK/axioms"; then
 fi
 for k in 'type-in-type' 'unsafe (co)fixpoints' 'positivity is assumed'; do
   if ! grep -q '<none>' <<< "$(grep -A1 -F "$k" "$WORK/coqchk.out")"; then
-    grep -A3 -F "$k" "$WORK/coqchk.out"; echo "no-False gate [4]: coqchk: '$k' is not <none> -> FAIL"; fail=1
+    # No such line at all also fails; "|| true" lets the gate say so.
+    grep -A3 -F "$k" "$WORK/coqchk.out" || true
+    echo "no-False gate [4]: coqchk: '$k' is not <none> -> FAIL"; fail=1
   fi
 done
 

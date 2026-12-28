@@ -64,14 +64,16 @@ nofalse_decls() { awk -v prefix="$1" -f "$NOFALSE_DIR/coq-decls.awk" "$2"; }
 # callers set pipefail, and grep -q closes the pipe at its first match, so on a
 # large output printf dies of SIGPIPE and the pipeline reads as "no match"
 # (which "!" would turn into a pass). Do not turn them back into pipes.
+# "Axioms:" is matched anywhere: coqtop puts its prompt before it
+# ("Coq < Axioms:"), so it is often not at the start of a line.
 nofalse_sealed_check() {
-  local out nl=$'\n'
-  out=$(printf 'From %s Require %s.\nPrint Assumptions %s.\n' "$1" "$2" "$3" \
-        | coqtop -quiet -R . "$1" 2>&1 || true)
-  if [[ $out == *"The reference $3 was not found"* ]]; then
+  local root=$1 requires=$2 name=$3 out
+  out=$(printf 'From %s Require %s.\nPrint Assumptions %s.\n' "$root" "$requires" "$name" \
+        | coqtop -quiet -R . "$root" 2>&1 || true)
+  if [[ $out == *"The reference $name was not found"* ]]; then
     echo hidden
   elif [[ $out == *'Closed under the global context'* \
-          && $nl$out != *"$nl"Axioms:* && $out != *Error* ]]; then
+          && $out != *Axioms:* && $out != *Error* ]]; then
     echo closed
   else
     echo open; printf '%s\n' "$out"

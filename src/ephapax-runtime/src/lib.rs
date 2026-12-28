@@ -16,8 +16,19 @@ pub mod list;
 #[cfg(all(not(feature = "std"), not(test), target_arch = "wasm32"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    // A trap, so that the host knows. A loop would never return to it.
-    core::arch::wasm32::unreachable()
+    stop()
+}
+
+/// Stop the program. In wasm this is a trap, so the host gets an error; a
+/// loop would never return to it.
+fn stop() -> ! {
+    #[cfg(target_arch = "wasm32")]
+    core::arch::wasm32::unreachable();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        extern crate std;
+        std::process::abort()
+    }
 }
 
 /// String handle: offset into linear memory
@@ -65,11 +76,6 @@ fn grow(bytes: u32) -> Option<u32> {
     }
 }
 
-/// Stop the program: memory that is not there must not be written.
-fn out_of_memory() -> ! {
-    panic!("ephapax-runtime: out of memory")
-}
-
 /// Initialise the runtime. The heap is new pages at the end of the memory,
 /// which nothing else uses. A second call erases the heap and starts again.
 ///
@@ -81,7 +87,7 @@ fn out_of_memory() -> ! {
 pub unsafe extern "C" fn __ephapax_init() {
     let mut start = state::HEAP_START.load(Relaxed);
     if start == 0 {
-        start = grow(PAGE).unwrap_or_else(|| out_of_memory());
+        start = grow(PAGE).unwrap_or_else(|| stop());
         state::HEAP_START.store(start, Relaxed);
         state::HEAP_END.store(start + PAGE, Relaxed);
     } else {
@@ -102,17 +108,17 @@ pub unsafe extern "C" fn __ephapax_init() {
 pub unsafe extern "C" fn __ephapax_bump_alloc(size: u32) -> u32 {
     let start = state::BUMP.load(Relaxed);
     if start == 0 {
-        panic!("ephapax-runtime: not initialised");
+        stop();
     }
     let next = start
         .checked_add(size)
         .and_then(|end| end.checked_next_multiple_of(4))
-        .unwrap_or_else(|| out_of_memory());
+        .unwrap_or_else(|| stop());
     let end = state::HEAP_END.load(Relaxed);
     if next > end {
         let pages = (next - end).div_ceil(PAGE);
         if grow(next - end) != Some(end) {
-            out_of_memory();
+            stop();
         }
         state::HEAP_END.store(end.saturating_add(pages * PAGE), Relaxed);
     }
@@ -175,7 +181,7 @@ pub unsafe extern "C" fn __ephapax_string_concat(
     let ptr2 = core::ptr::read(h2 as *const u32);
     let len2 = core::ptr::read((h2 + 4) as *const u32);
 
-    let new_len = len1.checked_add(len2).unwrap_or_else(|| out_of_memory());
+    let new_len = len1.checked_add(len2).unwrap_or_else(|| stop());
     let new_data = __ephapax_bump_alloc(new_len);
 
     // Copy first string

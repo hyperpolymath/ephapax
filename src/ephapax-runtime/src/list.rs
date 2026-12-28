@@ -39,7 +39,7 @@ pub unsafe extern "C" fn __ephapax_list_new(initial_capacity: u32) -> ListHandle
     let total_size = capacity
         .checked_mul(4)
         .and_then(|size| size.checked_add(8))
-        .unwrap_or_else(|| super::out_of_memory());
+        .unwrap_or_else(|| super::stop());
     let handle = super::__ephapax_bump_alloc(total_size);
 
     // Write capacity

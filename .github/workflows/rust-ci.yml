@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   rust-ci:
-    uses: metadatastician/standards/.github/workflows/rust-ci-reusable.yml@be39f900665fb7c042c05d1165da018adc1860f4
+    uses: metadatastician/standards/.github/workflows/rust-ci-reusable.yml@d5c2a7d06835e7df7c76a8ea1297d33a2a4b9b8a
 
   no-default-features:
     name: Cargo build + test (ephapax-cli, --no-default-features)
@@ -52,11 +52,6 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
         with:
           toolchain: stable   # required when SHA-pinned (no rust-toolchain.toml in repo)
-
-      - name: Cache cargo registry and build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          key: no-default-features
 
       - name: Cargo build -p ephapax-cli --no-default-features
         run: cargo build -p ephapax-cli --no-default-features
@@ -94,11 +89,6 @@ jobs:
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
         with:
           toolchain: stable   # required when SHA-pinned (no rust-toolchain.toml in repo)
-
-      - name: Cache cargo registry and build
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          key: wasm-validate
 
       - name: Install just + wasm-tools
         run: cargo install just wasm-tools --locked

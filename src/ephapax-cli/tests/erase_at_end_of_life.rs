@@ -180,8 +180,26 @@ fn a_value_of_a_recursive_type() {
 }
 
 /// The memory that the wipe itself uses is the same for each chain.
+///
+/// The 200 nested `let`s are compiled by recursive descent (parser,
+/// typing, code generation and dropping the nested AST), which needs
+/// more than the 2 MiB stack of a default test thread in a debug
+/// build: CI died with "thread 'a_long_chain' has overflowed its
+/// stack" before any assertion ran. Run the same assertions on a
+/// thread with a larger stack. This does not change what is checked;
+/// the compiler's own recursion depth on deeply nested programs is a
+/// separate limit, not this test's subject.
 #[test]
 fn a_long_chain() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(a_long_chain_body)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn a_long_chain_body() {
     let used = |n: usize, end: &str| {
         let mut body = "let l0 = Nil in ".to_string();
         for i in 0..n {

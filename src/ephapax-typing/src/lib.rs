@@ -121,6 +121,12 @@ pub enum TypeError {
     #[error("Closure consumes captured linear variable `{0}`; a closure may be called more than once, so it may only borrow a captured linear value")]
     LinearCaptureConsumed(Var),
 
+    /// A call with some of the arguments makes a function value that holds
+    /// them. Its type is unrestricted, so two calls would use a linear
+    /// argument twice.
+    #[error("This call leaves out an argument, so its result is a function that holds a value of type {0:?}. Such a value can be used only once, but the function could be called again. Give all the arguments in one call, or bind the value with `let!` first: the function can then be called only once")]
+    LinearArgumentHeld(Ty),
+
     /// Dereferencing a borrow of a linear value would yield an owned
     /// copy of it while the owner keeps it too.
     #[error("Cannot move a linear value of type {0:?} out of a borrow")]
@@ -1257,6 +1263,12 @@ pub struct TypeChecker {
     /// The marks of the function that is the value of the expression just
     /// checked with [`TypeChecker::check_function`].
     marks: Option<Arc<Marks>>,
+    /// The next expression to check is the function of a call.
+    applied: bool,
+    /// The value of the last call is a function that holds an argument of
+    /// this linear type, and no promise makes that function a value to use
+    /// once.
+    holds: Option<Ty>,
     /// The bindings whose marks the check has looked at.
     asked: HashSet<Var>,
     /// For each lambda in the body being checked, the type of its
@@ -1291,6 +1303,8 @@ impl TypeChecker {
             wildcard_obligations: Vec::new(),
             carried: Vec::new(),
             marks: None,
+            applied: false,
+            holds: None,
             asked: HashSet::new(),
             lambdas: HashMap::new(),
             lent: Vec::new(),
@@ -1511,9 +1525,16 @@ impl TypeChecker {
     /// [`TypeChecker::marks`], or whose own value is this value.
     fn check_function(&mut self, expr: &Expr) -> Result<Ty, SpannedTypeError> {
         self.marks = None;
+        self.holds = None;
+        let applied = std::mem::take(&mut self.applied);
         self.depth += 1;
-        let result = self.check_value(expr);
+        let mut result = self.check_value(expr);
         self.depth -= 1;
+        if !applied && result.is_ok() {
+            if let Some(held) = self.holds.take() {
+                result = Err(self.at(expr.span, TypeError::LinearArgumentHeld(held)));
+            }
+        }
         if self.depth == 0 {
             // Nothing is left that could need a borrow in this value.
             self.lent.clear();
@@ -2142,7 +2163,9 @@ impl TypeChecker {
 
     fn check_app(&mut self, s: Span, func: &Expr, arg: &Expr) -> Result<Ty, SpannedTypeError> {
         let mark = self.carried.len();
+        self.applied = true;
         let func_ty = self.check_function(func)?;
+        let holds = self.holds.take();
         let marks = self.marks.take();
         // A function with some of its arguments holds their promises: the
         // promises of argument `i` are at `Part(i)`. The call meets a
@@ -2169,13 +2192,21 @@ impl TypeChecker {
         };
         self.unify(s, &param, &arg_ty)?;
         let ret = self.resolve(&ret);
-        let given = at_known_places(&self.resolve(&param), &given);
+        let param = self.resolve(&param);
+        let given = at_known_places(&param, &given);
         let mark = self.carried.len();
+        let partial = match &marks {
+            Some(marks) if !marks.no_body => marks.given + 1 < marks.params.len(),
+            _ => matches!(ret, Ty::Fun { .. }),
+        };
         match marks {
             Some(marks) if !marks.no_body => self.pass_promises(s, func, marks, held, given)?,
             marks => self.pass_unseen(s, &param, &ret, marks, held, given)?,
         }
         let result = self.carried.split_off(mark);
+        if partial && result.is_empty() {
+            self.holds = holds.or_else(|| param.is_linear().then_some(param));
+        }
         self.carried.extend(at_known_places(&ret, &result));
         Ok(ret)
     }

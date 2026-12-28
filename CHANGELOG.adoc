@@ -28,6 +28,11 @@ whose result has a promise cannot be passed on (`+PromiseHidden+`). An
 `+src/ephapax-cli/tests/promise_through_calls.rs+`; the core of the rule is
 proved in `+formal/Promise.v+` and compared with this checker.
 
+* *Breaking, soundness*: a call with some of the arguments made a function that
+could be called again, so `+let g = f(s) in g(1) + g(2)+` used the string `+s+`
+twice. That is now `+LinearArgumentHeld+`. Give all the arguments, or bind the
+string with `+let!+`.
+
 Because `+drop+` now erases, a borrow used after its owner is used up would
 read a cleared string. That is now `+BorrowOutlivesOwner+`
 (`+let b = &s in (drop(s); String.len(b))+`). No mechanised proof covers

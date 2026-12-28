@@ -24,9 +24,9 @@ performance, correctness, 10 tests)
 are listed and must match exactly)
 * Benchmarks: `+src/ephapax-parser/benches/parse_bench.rs+`,
 `+src/ephapax-vram-cache/benches/cache_bench.rs+`
-* Total: *701 tests* (`+cargo test --workspace --all-targets+`);
+* Total: *702 tests* (`+cargo test --workspace --all-targets+`);
 pass/fail enforced by `+rust-ci.yml+`
-* Documented all-target tests: 701
+* Documented all-target tests: 702
 
 === CRG Testing Taxonomy — Status
 

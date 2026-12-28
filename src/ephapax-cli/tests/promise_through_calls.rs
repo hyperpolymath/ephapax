@@ -125,6 +125,53 @@ fn a_function_with_some_of_its_arguments_holds_their_promises() {
     );
 }
 
+/// Two calls of such a function would use the string twice.
+#[test]
+fn a_function_cannot_hold_a_string_that_has_no_promise() {
+    let f = "fn f(s: String@r, n: I32): I32 = String.len(s) + n\n\
+        fn three(s: String@r, n: I32, m: I32): I32 = String.len(s) + n + m\n\
+        fn pair(p: (I32, String@r), n: I32): I32 = let (a, s) = p in String.len(s) + a + n\n\
+        extern \"env\" { fn ext(s: String@r, n: I32): I32 }\n";
+    let main = |body: &str| format!("{f}fn main(): I32 = region r {{ {body} }}");
+    let s = "let s = String.new@r(\"a\") in";
+    for body in [
+        "let g = f(s) in g(1) + g(2)",
+        "let g = f(s) in g(1)",
+        "let g = three(s, 1) in g(1) + g(2)",
+        "let g = three(s) in g(1)(2)",
+        "let g = pair((1, s)) in g(1) + g(2)",
+        "let g = ext(s) in g(1) + g(2)",
+        "let g = (if true then f(s) else f(s)) in g(1) + g(2)",
+        "let h = f in let g = h(s) in g(1) + g(2)",
+        "(fn(h: I32 -> I32) -> h(1) + h(2))(f(s))",
+        "let p = (f(s), 1) in p.0(1) + p.0(2)",
+    ] {
+        let got = check(&main(&format!("{s} {body}")));
+        assert!(
+            matches!(got, Err(TypeError::LinearArgumentHeld(_))),
+            "{body}: {got:?}"
+        );
+    }
+    for body in [
+        "f(s, 1)",
+        "f(s)(1)",
+        "three(s)(1)(2)",
+        "three(s, 1)(2)",
+        "ext(s, 1)",
+        "pair((1, s), 2)",
+    ] {
+        accepted(&main(&format!("{s} {body}")));
+    }
+    // With `let!` the function is a value to use once, too.
+    let s = "let! s = String.new@r(\"a\") in";
+    accepted(&main(&format!("{s} let g = f(s) in g(1)")));
+    let twice = check(&main(&format!("{s} let g = f(s) in g(1) + g(2)")));
+    assert!(
+        matches!(twice, Err(TypeError::LinearVariableReused(_))),
+        "{twice:?}"
+    );
+}
+
 #[test]
 fn functions_that_call_themselves_or_each_other() {
     accepted(

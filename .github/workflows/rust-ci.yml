@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   rust-ci:
-    uses: metadatastician/standards/.github/workflows/rust-ci-reusable.yml@d5c2a7d06835e7df7c76a8ea1297d33a2a4b9b8a
+    uses: metadatastician/standards/.github/workflows/rust-ci-reusable.yml@fe1656a2e400e3da04e8308e9d8430f3b9b27609
 
   no-default-features:
     name: Cargo build + test (ephapax-cli, --no-default-features)

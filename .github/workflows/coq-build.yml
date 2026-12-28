@@ -73,12 +73,16 @@ jobs:
           CHANGED=$(git diff --name-only "$BASE" HEAD || true)
           echo "Changed files:"
           echo "$CHANGED"
-          if echo "$CHANGED" | grep -qE '^(formal/|\.github/workflows/coq-build\.yml$)'; then
-            echo "relevant=true" >> "$GITHUB_OUTPUT"
-            echo "detect: formal-relevant paths changed — running gate"
-          else
+          # Ask git, not `echo "$CHANGED" | grep -q`: under pipefail, grep
+          # closing the pipe early on a long list reads as "no match" and
+          # would skip the build while the gate passes. Exit 0 means no
+          # relevant change; 1 (changed) and any git error run the gate.
+          if git diff --quiet "$BASE" HEAD -- formal/ .github/workflows/coq-build.yml; then
             echo "relevant=false" >> "$GITHUB_OUTPUT"
             echo "detect: no formal-relevant paths — gate skipped via if-guard"
+          else
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            echo "detect: formal-relevant paths changed (or git diff failed) — running gate"
           fi
 
   coq-build:

@@ -3972,6 +3972,89 @@ fn fn_marks(tc: &mut TypeChecker, params: &[(Var, Ty)], ret_ty: &Ty, body: &Expr
     Some(marks)
 }
 
+/// The marks of a function that uses every place in its parameters exactly
+/// once: where [`find_marks`] starts.
+fn all_kept(params: &[(Var, Ty)]) -> Marks {
+    let all = |ty: &Ty| {
+        let kept = |(place, whole)| Kept {
+            place,
+            whole,
+            out: Vec::new(),
+        };
+        places(ty).into_iter().map(kept).collect::<Vec<_>>()
+    };
+    let mut params: Vec<_> = params.iter().map(|(n, ty)| (n.clone(), all(ty))).collect();
+    if params.is_empty() {
+        params.push(("()".into(), Vec::new()));
+    }
+    Marks {
+        params,
+        no_body: false,
+        ..Marks::no_body()
+    }
+}
+
+/// What [`find_marks`] knows about the rounds until now.
+#[derive(Default)]
+struct Rounds {
+    /// The names whose marks each declaration looked at, at its last check.
+    asked: HashMap<Var, HashSet<Var>>,
+    /// The names with new marks in the last round.
+    changed: HashSet<Var>,
+    /// The names with new marks in this round.
+    new: HashSet<Var>,
+}
+
+impl Rounds {
+    /// If the marks of `name` can be out of date.
+    fn stale(&self, name: &Var) -> bool {
+        self.asked
+            .get(name)
+            .is_none_or(|names| !names.is_disjoint(&self.changed) || !names.is_disjoint(&self.new))
+    }
+
+    /// Check a constant again.
+    fn constant(
+        &mut self,
+        tc: &mut TypeChecker,
+        name: &Var,
+        ty: Option<&Ty>,
+        value: &Expr,
+    ) -> Result<(), SpannedTypeError> {
+        let old = tc.ctx.vars.get(name).and_then(|e| e.marks.clone());
+        tc.asked.clear();
+        check_const(tc, name, ty, value)?;
+        self.asked
+            .insert(name.clone(), std::mem::take(&mut tc.asked));
+        if tc.ctx.vars[name].marks != old {
+            self.new.insert(name.clone());
+        }
+        Ok(())
+    }
+
+    /// Find the marks of a function again. The check of the bodies reports
+    /// an error in one.
+    fn function(
+        &mut self,
+        tc: &mut TypeChecker,
+        name: &Var,
+        params: &[(Var, Ty)],
+        ret_ty: &Ty,
+        body: &Expr,
+    ) {
+        tc.asked.clear();
+        let marks = fn_marks(tc, params, ret_ty, body);
+        self.asked
+            .insert(name.clone(), std::mem::take(&mut tc.asked));
+        if let Some(marks) = marks {
+            if tc.ctx.vars[name].marks.as_deref() != Some(&marks) {
+                self.new.insert(name.clone());
+                tc.ctx.set_marks(name, Some(Arc::new(marks)));
+            }
+        }
+    }
+}
+
 /// Check the constants, and find the marks of each function of the module.
 ///
 /// The functions can call each other, so this starts from the marks that
@@ -3981,65 +4064,26 @@ fn fn_marks(tc: &mut TypeChecker, params: &[(Var, Ty)], ret_ty: &Ty, body: &Expr
 /// so keeps a promise: it does not lose the value, but it does not use it
 /// either.
 fn find_marks(tc: &mut TypeChecker, module: &Module) -> Result<(), SpannedTypeError> {
+    let mut decls: Vec<&Decl> = Vec::new();
     for decl in &module.decls {
         if let Decl::Fn { name, params, .. } = decl {
-            let all = |ty: &Ty| {
-                let kept = |(place, whole)| Kept {
-                    place,
-                    whole,
-                    out: Vec::new(),
-                };
-                places(ty).into_iter().map(kept).collect::<Vec<_>>()
-            };
-            let mut params: Vec<_> = params.iter().map(|(n, ty)| (n.clone(), all(ty))).collect();
-            if params.is_empty() {
-                params.push(("()".into(), Vec::new()));
-            }
-            let marks = Marks {
-                params,
-                no_body: false,
-                ..Marks::no_body()
-            };
-            tc.ctx.set_marks(name, Some(Arc::new(marks)));
+            tc.ctx.set_marks(name, Some(Arc::new(all_kept(params))));
+            decls.push(decl);
         }
     }
-    // The names that each declaration has looked at, at its last check, and
-    // the names with new marks since then.
-    let mut asked: HashMap<&Var, HashSet<Var>> = HashMap::new();
-    let mut changed: Option<HashSet<Var>> = None;
+    let mut rounds = Rounds::default();
+    let mut first = true;
     loop {
-        let stale = |name: &Var, asked: &HashMap<&Var, HashSet<Var>>, new: &HashSet<Var>| {
-            let again = |changed: &HashSet<Var>| {
-                let names = &asked[name];
-                !names.is_disjoint(changed) || !names.is_disjoint(new)
-            };
-            changed.as_ref().is_none_or(again)
-        };
-        let mut new: HashSet<Var> = HashSet::new();
         // The value of a constant sees the functions and the constants
         // before it, and each function body sees each constant.
         for decl in &module.decls {
             if let Decl::Const { name, ty, value } = decl {
-                if !stale(name, &asked, &new) {
-                    continue;
-                }
-                let old = tc.ctx.vars.get(name).and_then(|e| e.marks.clone());
-                tc.asked.clear();
-                check_const(tc, name, ty.as_ref(), value)?;
-                asked.insert(name, std::mem::take(&mut tc.asked));
-                if tc.ctx.vars[name].marks != old {
-                    new.insert(name.clone());
+                if rounds.stale(name) {
+                    rounds.constant(tc, name, ty.as_ref(), value)?;
                 }
             }
         }
-        // A function often comes after those that it calls. This order
-        // finds the marks of a chain of calls in one round when it does,
-        // and the other one when it does not.
-        let mut decls: Vec<&Decl> = module.decls.iter().collect();
-        if changed.is_some() {
-            decls.reverse();
-        }
-        for decl in decls {
+        for decl in &decls {
             if let Decl::Fn {
                 name,
                 params,
@@ -4048,26 +4092,21 @@ fn find_marks(tc: &mut TypeChecker, module: &Module) -> Result<(), SpannedTypeEr
                 ..
             } = decl
             {
-                if !stale(name, &asked, &new) {
-                    continue;
-                }
-                tc.asked.clear();
-                let marks = fn_marks(tc, params, ret_ty, body);
-                asked.insert(name, std::mem::take(&mut tc.asked));
-                // The check of the bodies reports an error in one.
-                let Some(marks) = marks else {
-                    continue;
-                };
-                if tc.ctx.vars[name].marks.as_deref() != Some(&marks) {
-                    new.insert(name.clone());
-                    tc.ctx.set_marks(name, Some(Arc::new(marks)));
+                if rounds.stale(name) {
+                    rounds.function(tc, name, params, ret_ty, body);
                 }
             }
         }
-        if new.is_empty() {
+        if rounds.new.is_empty() {
             return Ok(());
         }
-        changed = Some(new);
+        rounds.changed = std::mem::take(&mut rounds.new);
+        // A function often comes after those that it calls: the first round
+        // then finds the marks of a chain of calls. The other order is for
+        // a function that comes before them.
+        if std::mem::take(&mut first) {
+            decls.reverse();
+        }
     }
 }
 

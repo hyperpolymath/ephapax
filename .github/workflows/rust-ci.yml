@@ -106,3 +106,23 @@ jobs:
             echo "wasm-tools validate (structural validity gate), including"
             echo "the hypatia bridge.eph integration target."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  runtime-wasm:
+    name: ephapax-runtime as WebAssembly (unoptimised + optimised)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    # The runtime has 32-bit addresses, so the native tests cannot run it,
+    # and an optimised build can trap where an unoptimised one does not.
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # v1
+        with:
+          toolchain: stable   # required when SHA-pinned (no rust-toolchain.toml in repo)
+          targets: wasm32-unknown-unknown
+
+      - name: Test each build of the runtime
+        run: cargo test -p ephapax-runtime --test wasm -- --ignored

@@ -16,52 +16,114 @@ pub mod list;
 #[cfg(all(not(feature = "std"), not(test), target_arch = "wasm32"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    // In WASM, we can't do much - just loop forever
-    loop {}
+    stop()
+}
+
+/// Stop the program. In wasm this is a trap, so the host gets an error; a
+/// loop would never return to it.
+fn stop() -> ! {
+    #[cfg(target_arch = "wasm32")]
+    core::arch::wasm32::unreachable();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        extern crate std;
+        std::process::abort()
+    }
 }
 
 /// String handle: offset into linear memory
 pub type StringHandle = u32;
 
-/// Memory layout constants
-pub mod layout {
-    /// Offset of bump pointer
-    pub const BUMP_PTR: usize = 0;
-    /// Offset of region stack pointer
-    pub const REGION_SP: usize = 4;
-    /// Start of region stack
-    pub const REGION_STACK: usize = 8;
-    /// Maximum region stack depth
-    pub const MAX_REGION_DEPTH: usize = 64;
-    /// Start of heap
-    pub const HEAP_START: usize = REGION_STACK + MAX_REGION_DEPTH * 4;
+/// Maximum depth of nested regions.
+pub const MAX_REGION_DEPTH: usize = 64;
+
+/// The state of the allocator. It is in variables, not at fixed addresses:
+/// address 0 is the null pointer, and an optimised build makes a write to it
+/// a trap; and the low addresses of the memory are the stack of Rust.
+/// WebAssembly has one thread here, so `Relaxed` is an ordinary access.
+mod state {
+    use super::MAX_REGION_DEPTH;
+    use core::sync::atomic::AtomicU32;
+
+    /// Start of the heap, or 0 before `__ephapax_init`.
+    pub static HEAP_START: AtomicU32 = AtomicU32::new(0);
+    /// The next free address.
+    pub static BUMP: AtomicU32 = AtomicU32::new(0);
+    /// The end of the memory that the heap has.
+    pub static HEAP_END: AtomicU32 = AtomicU32::new(0);
+    /// The number of regions that are open.
+    pub static DEPTH: AtomicU32 = AtomicU32::new(0);
+    /// For each open region, the next free address when it began.
+    pub static REGIONS: [AtomicU32; MAX_REGION_DEPTH] =
+        [const { AtomicU32::new(0) }; MAX_REGION_DEPTH];
+}
+use core::sync::atomic::Ordering::Relaxed;
+
+const PAGE: u32 = 65536;
+
+/// Add pages for `bytes` to the memory. Returns the address of the first
+/// one, or `None` when there is no more memory.
+fn grow(bytes: u32) -> Option<u32> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let old = core::arch::wasm32::memory_grow::<0>(bytes.div_ceil(PAGE) as usize);
+        (old != usize::MAX).then(|| old as u32 * PAGE)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = bytes;
+        None
+    }
 }
 
-/// Initialise runtime memory
+/// Initialise the runtime. The heap is new pages at the end of the memory,
+/// which nothing else uses. A second call erases the heap and starts again.
 ///
 /// # Safety
 ///
-/// Must be called before any other runtime functions.
-/// Assumes linear memory is properly allocated.
+/// Must be called before any other runtime function. Each handle from
+/// before the call is dead.
 #[no_mangle]
 pub unsafe extern "C" fn __ephapax_init() {
-    // Set initial bump pointer
-    core::ptr::write(layout::BUMP_PTR as *mut u32, layout::HEAP_START as u32);
-    // Set initial region stack pointer (empty)
-    core::ptr::write(layout::REGION_SP as *mut u32, layout::REGION_STACK as u32);
+    let mut start = state::HEAP_START.load(Relaxed);
+    if start == 0 {
+        start = grow(PAGE).unwrap_or_else(|| stop());
+        state::HEAP_START.store(start, Relaxed);
+        state::HEAP_END.store(start + PAGE, Relaxed);
+    } else {
+        wipe(start, state::BUMP.load(Relaxed) - start);
+    }
+    state::BUMP.store(start, Relaxed);
+    state::DEPTH.store(0, Relaxed);
 }
 
-/// Bump allocate `size` bytes, return pointer
+/// Bump allocate `size` bytes, return the address, a multiple of 4. Traps
+/// when there is no more memory, before `__ephapax_init`, and when other
+/// code took the pages that come after the heap.
 ///
 /// # Safety
 ///
-/// Assumes runtime has been initialised and sufficient memory is available.
+/// The runtime must be initialised.
 #[no_mangle]
 pub unsafe extern "C" fn __ephapax_bump_alloc(size: u32) -> u32 {
-    let bump_ptr = core::ptr::read(layout::BUMP_PTR as *const u32);
-    let new_ptr = bump_ptr + size;
-    core::ptr::write(layout::BUMP_PTR as *mut u32, new_ptr);
-    bump_ptr
+    let start = state::BUMP.load(Relaxed);
+    if start == 0 {
+        stop();
+    }
+    let next = start
+        .checked_add(size)
+        .and_then(|end| end.checked_next_multiple_of(4))
+        .unwrap_or_else(|| stop());
+    let end = state::HEAP_END.load(Relaxed);
+    if next > end {
+        let pages = (next - end).div_ceil(PAGE);
+        if grow(next - end) != Some(end) {
+            stop();
+        }
+        state::HEAP_END.store(end.saturating_add(pages * PAGE), Relaxed);
+    }
+    state::BUMP.store(next, Relaxed);
+    start
 }
 
 /// Create a new string from data pointer and length
@@ -119,7 +181,7 @@ pub unsafe extern "C" fn __ephapax_string_concat(
     let ptr2 = core::ptr::read(h2 as *const u32);
     let len2 = core::ptr::read((h2 + 4) as *const u32);
 
-    let new_len = len1 + len2;
+    let new_len = len1.checked_add(len2).unwrap_or_else(|| stop());
     let new_data = __ephapax_bump_alloc(new_len);
 
     // Copy first string
@@ -159,8 +221,8 @@ unsafe fn wipe(ptr: u32, len: u32) {
 pub unsafe extern "C" fn __ephapax_string_drop(handle: StringHandle) {
     let ptr = __ephapax_string_ptr(handle);
     let len = __ephapax_string_len(handle);
-    let heap_end = core::ptr::read(layout::BUMP_PTR as *const u32);
-    if ptr >= layout::HEAP_START as u32 && ptr < heap_end && len <= heap_end - ptr {
+    let heap_end = state::BUMP.load(Relaxed);
+    if ptr >= state::HEAP_START.load(Relaxed) && ptr < heap_end && len <= heap_end - ptr {
         wipe(ptr, len);
     }
     wipe(handle, 8);
@@ -293,22 +355,13 @@ pub unsafe extern "C" fn __ephapax_string_eq(h1: StringHandle, h2: StringHandle)
 /// Must not exceed maximum region depth.
 #[no_mangle]
 pub unsafe extern "C" fn __ephapax_region_enter() -> u32 {
-    let region_sp = core::ptr::read(layout::REGION_SP as *const u32);
-
-    // Bounds check: ensure we don't exceed maximum region depth
-    let max_sp = (layout::REGION_STACK + layout::MAX_REGION_DEPTH * 4) as u32;
-    if region_sp >= max_sp {
+    let depth = state::DEPTH.load(Relaxed);
+    let Some(region) = state::REGIONS.get(depth as usize) else {
         // Region stack full - cannot nest deeper
         return 0;
-    }
-
-    let bump_ptr = core::ptr::read(layout::BUMP_PTR as *const u32);
-
-    // Push bump_ptr onto region stack
-    core::ptr::write(region_sp as *mut u32, bump_ptr);
-
-    // Increment region stack pointer
-    core::ptr::write(layout::REGION_SP as *mut u32, region_sp + 4);
+    };
+    region.store(state::BUMP.load(Relaxed), Relaxed);
+    state::DEPTH.store(depth + 1, Relaxed);
 
     1 // Success
 }
@@ -322,25 +375,18 @@ pub unsafe extern "C" fn __ephapax_region_enter() -> u32 {
 /// Must have a matching `__ephapax_region_enter` call.
 #[no_mangle]
 pub unsafe extern "C" fn __ephapax_region_exit() -> u32 {
-    let region_sp = core::ptr::read(layout::REGION_SP as *const u32);
-
-    // Bounds check: ensure we have a region to exit
-    if region_sp <= layout::REGION_STACK as u32 {
+    let Some(depth) = state::DEPTH.load(Relaxed).checked_sub(1) else {
         // No region to exit - stack underflow
         return 0;
-    }
-
-    // Decrement and read saved bump_ptr
-    let new_sp = region_sp - 4;
-    let saved_bump = core::ptr::read(new_sp as *const u32);
+    };
+    let saved_bump = state::REGIONS[depth as usize].load(Relaxed);
 
     // Nothing that was allocated in the region stays in memory.
-    let bump_ptr = core::ptr::read(layout::BUMP_PTR as *const u32);
-    wipe(saved_bump, bump_ptr.saturating_sub(saved_bump));
+    wipe(saved_bump, state::BUMP.load(Relaxed) - saved_bump);
 
     // Restore bump pointer (effectively frees all region allocations)
-    core::ptr::write(layout::BUMP_PTR as *mut u32, saved_bump);
-    core::ptr::write(layout::REGION_SP as *mut u32, new_sp);
+    state::BUMP.store(saved_bump, Relaxed);
+    state::DEPTH.store(depth, Relaxed);
 
     1 // Success
 }
@@ -352,30 +398,5 @@ pub unsafe extern "C" fn __ephapax_region_exit() -> u32 {
 /// Assumes runtime has been initialised.
 #[no_mangle]
 pub unsafe extern "C" fn __ephapax_in_region() -> u32 {
-    let region_sp = core::ptr::read(layout::REGION_SP as *const u32);
-    if region_sp > layout::REGION_STACK as u32 {
-        1
-    } else {
-        0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_string_from_char() {
-        unsafe {
-            // Initialize a small memory region for testing
-            let mut memory = vec![0u8; 1024];
-            let base = memory.as_mut_ptr();
-
-            // Initialize runtime
-            core::ptr::write(base as *mut u32, layout::HEAP_START as u32);
-
-            // This test needs proper WASM memory simulation
-            // For now, just verify the function signature is correct
-        }
-    }
+    u32::from(state::DEPTH.load(Relaxed) > 0)
 }

@@ -4856,6 +4856,31 @@ mod tests {
         ));
     }
 
+    /// A body with an error leaves its promises behind. [`TypeChecker::attempt`]
+    /// takes them away too, so no program shows a difference.
+    #[test]
+    fn the_check_of_a_body_starts_with_nothing_of_the_last_one() {
+        let mut tc = TypeChecker::new();
+        let (int, unit) = (Ty::Base(BaseTy::I32), Ty::Base(BaseTy::Unit));
+        // let! n = 5 in n, which is not a `()`.
+        let wrong = dummy_expr(ExprKind::LetLin {
+            name: "n".into(),
+            ty: None,
+            value: Box::new(dummy_expr(ExprKind::Lit(Literal::I32(5)))),
+            body: Box::new(dummy_expr(ExprKind::Var("n".into()))),
+        });
+        assert!(fn_body(&mut tc, &[], &unit, &wrong, None).is_err());
+        assert_eq!(tc.carried.len(), 1, "the first body left its promise");
+        let loan: Loan = ("s".into(), 0);
+        tc.lent.push(loan.clone());
+        tc.loans_used.push(loan);
+
+        let one = dummy_expr(ExprKind::Lit(Literal::I32(1)));
+        let body = fn_body(&mut tc, &[], &int, &one, None);
+        assert!(body.is_ok_and(|b| b.promises.is_empty()));
+        assert!(tc.lent.is_empty() && tc.loans_used.is_empty());
+    }
+
     #[test]
     fn test_borrow_then_consume_ok() {
         let mut tc = TypeChecker::new();

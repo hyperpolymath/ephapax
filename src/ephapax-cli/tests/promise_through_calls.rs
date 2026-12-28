@@ -307,3 +307,70 @@ fn a_constant_that_names_a_constant() {
         "{lost:?}"
     );
 }
+
+/// Whatever an unknown function gives back, a string that it used up cannot
+/// be in a number. It can be in a function.
+#[test]
+fn an_unknown_function_gives_back_a_string_where_there_is_room() {
+    let main = |functions: &str, body: &str| {
+        format!(
+            "fn h(s: String@r, x: I32): I32 = String.len(s) + x\n{functions}\n\
+             fn main(): I32 = region r {{ let! s = String.new@r(\"x\") in {body} }}"
+        )
+    };
+    let run = "fn run(f: String@r -> I32 -> I32, s: String@r): I32 = f(s, 0)";
+    let drops = "fn(t: String@r) -> (drop(t); fn(i: I32) -> i)";
+    accepted(&main(run, &format!("let n = run({drops}, s) in 0")));
+
+    // `f` can put `h(s)` in the pair.
+    let hides = "fn(t: String@r) -> (h(t), 1)";
+    let run = |rest: &str| {
+        format!(
+            "fn run(f: String@r -> (I32 -> I32, I32), s: String@r): I32 = let p = f(s) in {rest}"
+        )
+    };
+    let call = format!("run({hides}, s)");
+    rejected(&main(&run("p.1"), &call), ("discarded", "s"));
+    rejected(&main(&run("0"), &call), ("lost", "s"));
+    accepted(&main(&run("p.0(1)"), &call));
+
+    // A number that a function holds can be in a number.
+    rejected(
+        "fn add(x: I32, y: I32): I32 = x + y\n\
+         fn other(x: I32, y: I32): I32 = y + x\n\
+         fn main(): I32 = let! a = 1 in let! b = 2 in \
+         let n = (if true then add(a) else other(a))(b) in 0",
+        ("unknown", "b"),
+    );
+}
+
+/// The marks of `make` are not known when the constant is checked first.
+#[test]
+fn a_constant_that_calls_the_result_of_a_function() {
+    let make = "fn make(): I32 -> I32 = fn(x: I32) -> x";
+    let result = "let result = let f = make() in let! a = 1 in f(a)";
+    accepted(&format!("{make}\n{result}\nfn main(): I32 = result"));
+    accepted(&format!("{result}\n{make}\nfn main(): I32 = result"));
+    // A constant and a function that need `result` first.
+    accepted(&format!(
+        "{make}\n{result}\nlet next = result + 1\n\
+         let lent = (let b = &result in 1)\nfn main(): I32 = next + lent"
+    ));
+    let loses = "fn make(): I32 -> I32 = fn(x: I32) -> 2";
+    rejected(
+        &format!("{loses}\n{result}\nlet next = result\nfn main(): I32 = next"),
+        ("not kept", "a"),
+    );
+}
+
+/// Each lambda more doubled the time.
+#[test]
+fn many_lambdas_inside_each_other() {
+    let nested = |last: &str| {
+        let params: String = (0..60).map(|i| format!("fn(v{i}: I32) -> ")).collect();
+        format!("fn main(): I32 = let f = {params}{last} in 0")
+    };
+    accepted(&nested("v0"));
+    accepted(&nested("v59"));
+    assert!(check(&nested("true + 1")).is_err());
+}

@@ -1836,9 +1836,8 @@ impl TypeChecker {
                 self.carried.extend(entry.promises.iter().cloned());
             }
             self.marks = entry.marks.clone();
-            if self.marks.is_some() {
-                self.asked.insert(name.clone());
-            }
+            // Without marks too: a constant can get them in a later round.
+            self.asked.insert(name.clone());
             if may_hold_borrow(&self.resolve(&ty)) {
                 self.use_loans(s, &loans)?;
             }
@@ -2292,10 +2291,11 @@ impl TypeChecker {
             let first = |p: &Promise| p.moved([&[Step::Part(0)], &p.path[..]].concat());
             self.carried.extend(given.iter().map(first));
         } else if marks.is_none() || ret.is_linear() || has_unif(ret) {
-            // The value can be in the result, at any place that has room.
+            // Each value can be in the result, at any place that has room:
+            // nothing says which argument the function gives back.
             let has_room = ret.is_linear() || has_unif(ret);
             let given = given.iter().filter(|_| has_room);
-            if let Some(promise) = given.chain(&held).next() {
+            for promise in given.chain(&held) {
                 for (path, _) in places(ret) {
                     self.carried.push(promise.moved(path));
                 }

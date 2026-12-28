@@ -85,7 +85,10 @@ done
 coqtop -quiet -R . Ephapax < "$WORK/census.v" > "$WORK/census.out" 2>&1 || true
 closed=$(grep -c 'Closed under the global context' "$WORK/census.out" || true)
 if grep -qE '^Axioms:|Error' "$WORK/census.out"; then
-  grep -nE -B3 -A8 '^Axioms:|Error' "$WORK/census.out" | head -80
+  # Through a file, not a pipe: head closing a pipe early would kill grep, and
+  # pipefail would then end the gate before it prints its verdict.
+  grep -nE -B3 -A8 '^Axioms:|Error' "$WORK/census.out" > "$WORK/census.bad"
+  head -80 "$WORK/census.bad"
   echo "no-False gate [3]: a named result depends on an assumption, or coqtop errored -> FAIL"; fail=1
 fi
 if [ "$closed" -ne "$total" ]; then
@@ -101,7 +104,7 @@ while IFS= read -r n; do
   case "$out" in
     hidden) sealed_hidden=$((sealed_hidden + 1)) ;;
     closed) sealed_closed=$((sealed_closed + 1)) ;;
-    *) printf '%s\n' "$out" | head -20
+    *) head -20 <<< "$out"
        echo "no-False gate [3]: sealed-module result $n is not closed -> FAIL"; fail=1 ;;
   esac
 done < "$WORK/optional"
@@ -115,7 +118,7 @@ if grep -q 'Ephapax\.' "$WORK/axioms"; then
   cat "$WORK/axioms"; echo "no-False gate [4]: coqchk reports an Ephapax axiom -> FAIL"; fail=1
 fi
 for k in 'type-in-type' 'unsafe (co)fixpoints' 'positivity is assumed'; do
-  if ! grep -A1 -F "$k" "$WORK/coqchk.out" | grep -q '<none>'; then
+  if ! grep -q '<none>' <<< "$(grep -A1 -F "$k" "$WORK/coqchk.out")"; then
     grep -A3 -F "$k" "$WORK/coqchk.out"; echo "no-False gate [4]: coqchk: '$k' is not <none> -> FAIL"; fail=1
   fi
 done

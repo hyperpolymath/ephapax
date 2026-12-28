@@ -20,6 +20,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # no_std compatible - no external deps for WASM target
 
+[dev-dependencies]
+wasmtime.workspace = true
+
 [features]
 default = ["std"]
 std = []

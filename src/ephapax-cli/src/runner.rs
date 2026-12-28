@@ -21,6 +21,10 @@ use wasmtime::{Caller, Engine, Error, Linker, Memory, Module, Store, Val};
 type Argv = Vec<String>;
 
 /// Call the exported, parameterless `main` of `wasm` and return its result.
+///
+/// When `main` traps, nothing in the module erases what is in its memory, so
+/// this calls `__ephapax_wipe`, also when `main` ends normally. Any other
+/// host has to do the same.
 pub fn run_main(wasm: &[u8], argv: Argv) -> Result<Val, String> {
     let engine = Engine::default();
     let module = Module::new(&engine, wasm).map_err(|e| format!("cannot load module: {e}"))?;
@@ -35,8 +39,13 @@ pub fn run_main(wasm: &[u8], argv: Argv) -> Result<Val, String> {
         .ok_or("module exports no `main`")?;
     // Every Ephapax function returns exactly one value.
     let mut results = [Val::I32(0)];
-    main.call(&mut store, &[], &mut results)
-        .map_err(|e| format!("Runtime error: {}", e.root_cause()))?;
+    let ended = main.call(&mut store, &[], &mut results);
+    // A module from an older compiler has no such function.
+    if let Some(wipe) = instance.get_func(&mut store, "__ephapax_wipe") {
+        wipe.call(&mut store, &[], &mut [])
+            .map_err(|e| format!("cannot erase the memory: {e}"))?;
+    }
+    ended.map_err(|e| format!("Runtime error: {}", e.root_cause()))?;
     Ok(results[0])
 }
 

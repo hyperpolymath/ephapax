@@ -61,7 +61,7 @@ use ephapax_syntax::{
     BaseTy, BinOp, Decl, Expr, ExprKind, ExternItem, Linearity, Literal, MatchArm,
     Module as AstModule, Pattern, Ty, UnaryOp,
 };
-use ephapax_typing::ExprTypes;
+use ephapax_typing::{may_hold_borrow, ExprTypes};
 use smol_str::SmolStr;
 use std::collections::HashMap;
 use wasm_encoder::{
@@ -87,8 +87,18 @@ const TUPLE_SLOT: i32 = 8;
 /// program, and the next evaluation of the same expression reads it again.
 const HEAP_BASE_ADDR: i32 = 4;
 
-/// Region metadata size (bump_ptr + heap_base + region_sp + padding)
+/// Address of the address where the innermost open region starts, or 0.
+/// That word holds the start of the region around it, and so on: the open
+/// regions are a list in the heap, so there is no limit to their depth.
+/// (They were a stack below the string literals. More than about 250 open
+/// regions overwrote the literals and then the heap, with no error.)
+const REGION_ADDR: i32 = 8;
+
+/// Region metadata size (bump_ptr + heap_base + region start + padding)
 pub const REGION_HEADER_SIZE: u32 = 16;
+
+/// A wasm page is `1 << PAGE_BITS` bytes.
+const PAGE_BITS: i32 = 16;
 
 /// Initial memory pages (64 KiB each)
 pub const INITIAL_PAGES: u64 = 1;
@@ -131,9 +141,12 @@ const OFFSET_LIST_APPEND: u32 = 8;
 const OFFSET_LIST_GET: u32 = 9;
 const OFFSET_STRING_EQ: u32 = 10;
 const OFFSET_FMOD: u32 = 11;
+const OFFSET_STRING_MOVE: u32 = 12;
+const OFFSET_REGION_KEEP: u32 = 13;
+const OFFSET_WIPE: u32 = 14;
 
 /// Number of runtime helper functions emitted in the code section.
-const NUM_RUNTIME_FNS: u32 = 12;
+const NUM_RUNTIME_FNS: u32 = 15;
 
 // ---------------------------------------------------------------------------
 // Well-known WASM type indices
@@ -161,8 +174,11 @@ const TYPE_LIST_GET: u32 = 8;
 /// Type 9: `(f64, f64) -> f64`   (fmod)
 const TYPE_F64_F64_F64: u32 = 9;
 
+/// Type 10: `(i32, i32, i32) -> i32`   (string_move)
+const TYPE_STRING_MOVE: u32 = 10;
+
 /// Number of fixed type entries in the type section.
-const NUM_FIXED_TYPES: u32 = 10;
+const NUM_FIXED_TYPES: u32 = 11;
 
 /// Bytes per list element. A slot holds the i64 bit pattern of any scalar
 /// or handle, so one pair of runtime helpers serves every element type.
@@ -515,6 +531,13 @@ struct LocalTracker {
     linear_locals: HashMap<u32, bool>,
     /// WebAssembly types for non-parameter locals, in index order.
     extra_local_types: Vec<ValType>,
+    /// The locals that own a value which has to be erased. A move out of
+    /// one sets it to 0, so that at run time it is known on each path if
+    /// the value is still there.
+    owners: std::collections::HashSet<u32>,
+    /// The owners whose values have not been erased yet, with the types of
+    /// the values. See [`Codegen::compile_expr`].
+    to_erase: Vec<(u32, Ty)>,
 }
 
 impl LocalTracker {
@@ -525,7 +548,16 @@ impl LocalTracker {
             next_idx: num_params,
             linear_locals: HashMap::new(),
             extra_local_types: Vec::new(),
+            owners: std::collections::HashSet::new(),
+            to_erase: Vec::new(),
         }
+    }
+
+    /// The local `idx` owns a value of type `ty`: erase it when it is not
+    /// needed any more.
+    fn own(&mut self, idx: u32, ty: Ty) {
+        self.owners.insert(idx);
+        self.to_erase.push((idx, ty));
     }
 
     /// Bind a named variable with its concrete WebAssembly local type.
@@ -864,6 +896,15 @@ impl Codegen {
     }
 
     /// First user-defined fn index, after imports and runtime helpers.
+    fn fn_string_move(&self) -> u32 {
+        self.import_count() + OFFSET_STRING_MOVE
+    }
+    fn fn_region_keep(&self) -> u32 {
+        self.import_count() + OFFSET_REGION_KEEP
+    }
+    fn fn_wipe(&self) -> u32 {
+        self.import_count() + OFFSET_WIPE
+    }
     fn first_user_fn(&self) -> u32 {
         self.import_count() + NUM_RUNTIME_FNS
     }
@@ -995,8 +1036,10 @@ impl Codegen {
     fn compile_standalone_body(&mut self, body: &Expr) -> Function {
         self.locals = LocalTracker::new(0);
         let mut scratch = Function::new(Vec::<(u32, ValType)>::new());
+        scratch.instruction(&Instruction::Call(self.fn_region_enter()));
         self.compile_expr(&mut scratch, body);
         scratch.instruction(&Instruction::Drop);
+        scratch.instruction(&Instruction::Call(self.fn_region_exit()));
         scratch.instruction(&Instruction::End);
         self.with_locals(scratch)
     }
@@ -1054,7 +1097,7 @@ impl Codegen {
         let mut func_sec = FunctionSection::new();
         let mut code_sec = CodeSection::new();
 
-        // Runtime helpers (7 functions, indices 2..8)
+        // Runtime helpers
         self.append_runtime_funcs(&mut func_sec, &mut code_sec);
 
         // User functions
@@ -1062,6 +1105,7 @@ impl Codegen {
 
         // Lambda functions (discovered during user function compilation)
         self.append_lambda_funcs(&mut func_sec, &mut code_sec)?;
+        self.append_exported_main(ast, &mut func_sec, &mut code_sec);
 
         // Emit sections in WASM-required order:
         // Type, Import, Function, Table, Memory, Export, Element, Code, Data.
@@ -1277,6 +1321,11 @@ impl Codegen {
             .ty()
             .function(vec![ValType::F64, ValType::F64], vec![ValType::F64]);
 
+        // Type 10: (i32, i32, i32) -> i32
+        types
+            .ty()
+            .function(vec![ValType::I32; 3], vec![ValType::I32]);
+
         // Dynamic extra types
         for (params, results) in &self.extra_types {
             types.ty().function(params.clone(), results.clone());
@@ -1435,7 +1484,7 @@ impl Codegen {
         self.module.section(&elements);
     }
 
-    /// Append the 7 runtime helper functions to the given sections.
+    /// Append the runtime helper functions to the given sections.
     fn append_runtime_funcs(&mut self, func_sec: &mut FunctionSection, code_sec: &mut CodeSection) {
         // 2: bump_alloc  (i32, i32) -> i32
         func_sec.function(TYPE_I32_I32_I32);
@@ -1499,6 +1548,20 @@ impl Codegen {
         // 13: fmod  (f64, f64) -> f64
         func_sec.function(TYPE_F64_F64_F64);
         code_sec.function(&gen_fmod());
+
+        // 14: string_move  (i32, i32, i32) -> i32
+        func_sec.function(TYPE_STRING_MOVE);
+        let (f, sites) = self.gen_string_move();
+        code_sec.function(&f);
+        self.record_access_sites(self.fn_string_move(), &sites);
+
+        // 15: region_keep  (i32) -> ()
+        func_sec.function(TYPE_I32_VOID);
+        code_sec.function(&gen_region_keep());
+
+        // 16: wipe  () -> ()
+        func_sec.function(TYPE_VOID_VOID);
+        code_sec.function(&gen_wipe());
     }
 
     /// Append user-defined functions from the AST.
@@ -1620,12 +1683,56 @@ impl Codegen {
         for decl in &ast.decls {
             if let Decl::Fn { name, .. } = decl {
                 if let Some(info) = self.user_fns.get(name.as_str()) {
-                    exports.export(name.as_str(), ExportKind::Func, info.wasm_fn_idx);
+                    let idx = match name.as_str() {
+                        "main" => self.exported_main(),
+                        _ => info.wasm_fn_idx,
+                    };
+                    exports.export(name.as_str(), ExportKind::Func, idx);
                 }
             }
         }
 
         self.module.section(&exports);
+    }
+
+    /// The function that the host calls as `main`: the last one.
+    fn exported_main(&self) -> u32 {
+        self.first_user_fn() + self.user_fns.len() as u32 + self.lambda_fns.len() as u32
+    }
+
+    /// `main`, in a region of its own. So nothing is left in the memory
+    /// when the program ends, not even what a region had to leave behind
+    /// ([`Self::leave_region`]). The program itself can call `main` too, so
+    /// that function stays as it is.
+    fn append_exported_main(
+        &mut self,
+        ast: &AstModule,
+        func_sec: &mut FunctionSection,
+        code_sec: &mut CodeSection,
+    ) {
+        let main = ast.decls.iter().find_map(|decl| match decl {
+            Decl::Fn {
+                name,
+                params,
+                ret_ty,
+                ..
+            } if name == "main" => Some((params.len() as u32, ret_ty)),
+            _ => None,
+        });
+        let Some(((params, ret_ty), info)) = main.zip(self.user_fns.get("main").cloned()) else {
+            return;
+        };
+        func_sec.function(info.wasm_type_idx);
+        self.locals = LocalTracker::new(params);
+        let mut scratch = Function::new(Vec::<(u32, ValType)>::new());
+        scratch.instruction(&Instruction::Call(self.fn_region_enter()));
+        for param in 0..params {
+            scratch.instruction(&Instruction::LocalGet(param));
+        }
+        scratch.instruction(&Instruction::Call(info.wasm_fn_idx));
+        self.leave_region(&mut scratch, Some(ret_ty));
+        scratch.instruction(&Instruction::End);
+        code_sec.function(&self.with_locals(scratch));
     }
 
     fn add_runtime_exports(&self, exports: &mut ExportSection) {
@@ -1664,6 +1771,7 @@ impl Codegen {
             ExportKind::Func,
             self.fn_region_exit(),
         );
+        exports.export("__ephapax_wipe", ExportKind::Func, self.fn_wipe());
         exports.export("memory", ExportKind::Memory, 0);
     }
 
@@ -1671,15 +1779,12 @@ impl Codegen {
         let mut data = wasm_encoder::DataSection::new();
 
         // Allocator state. The bump pointer (address 0) starts above the
-        // string literals, and the region stack pointer (address 8) starts
-        // so that the first saved bump pointer lands at address 16. Both
-        // used to start at 0: the first allocation then returned address
-        // 0 and writing to it overwrote the bump pointer itself.
+        // string literals. (It used to start at 0: the first allocation
+        // then overwrote the bump pointer itself.) No region is open.
         let heap_base = align_up(self.data_offset as u64, 8) as u32;
-        let mut header = [0u8; 12];
+        let mut header = [0u8; REGION_HEADER_SIZE as usize];
         header[0..4].copy_from_slice(&heap_base.to_le_bytes());
         header[HEAP_BASE_ADDR as usize..8].copy_from_slice(&heap_base.to_le_bytes());
-        header[8..12].copy_from_slice(&(REGION_HEADER_SIZE - 4).to_le_bytes());
         data.active(0, &wasm_encoder::ConstExpr::i32_const(0), header);
 
         for (offset, bytes) in &self.data_entries {
@@ -1789,25 +1894,58 @@ impl Codegen {
     // Runtime function generators
     // -----------------------------------------------------------------------
 
-    /// Bump allocator: `(size: i32, _: i32) -> ptr: i32`
+    /// Bump allocator: `(size: i32, _: i32) -> ptr: i32`. Takes more pages
+    /// when it needs them, and traps when there are none.
     fn gen_bump_alloc(&self) -> Function {
-        let mut f = Function::new(vec![(1, ValType::I32)]); // local for old_ptr
-
-        // old_ptr = mem[0]  (bump pointer lives at address 0)
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32Load(mem_arg(0)));
-        f.instruction(&Instruction::LocalSet(2));
-
-        // mem[0] = old_ptr + size
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::LocalGet(0)); // size parameter
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::I32Store(mem_arg(0)));
-
-        // return old_ptr
-        f.instruction(&Instruction::LocalGet(2));
-        f.instruction(&Instruction::End);
+        use wasm_encoder::BlockType::Empty;
+        // locals: 2 = old_ptr, 3 = new_ptr, 4 = end of the memory
+        let mut f = Function::new(vec![(3, ValType::I32)]);
+        for i in [
+            Instruction::I32Const(0),
+            Instruction::I32Load(mem_arg(0)),
+            Instruction::LocalTee(2),
+            Instruction::LocalGet(0),
+            Instruction::I32Add,
+            Instruction::LocalTee(3),
+            // More than the address space.
+            Instruction::LocalGet(2),
+            Instruction::I32LtU,
+            Instruction::If(Empty),
+            Instruction::Unreachable,
+            Instruction::End,
+            Instruction::LocalGet(3),
+            Instruction::MemorySize(0),
+            Instruction::I32Const(PAGE_BITS),
+            Instruction::I32Shl,
+            Instruction::LocalTee(4),
+            Instruction::I32GtU,
+            Instruction::If(Empty),
+            // memory.grow((new_ptr - end - 1) / 64 KiB + 1)
+            Instruction::LocalGet(3),
+            Instruction::LocalGet(4),
+            Instruction::I32Sub,
+            Instruction::I32Const(1),
+            Instruction::I32Sub,
+            Instruction::I32Const(PAGE_BITS),
+            Instruction::I32ShrU,
+            Instruction::I32Const(1),
+            Instruction::I32Add,
+            Instruction::MemoryGrow(0),
+            Instruction::I32Const(-1),
+            Instruction::I32Eq,
+            Instruction::If(Empty),
+            Instruction::Unreachable,
+            Instruction::End,
+            Instruction::End,
+            // mem[0] = new_ptr
+            Instruction::I32Const(0),
+            Instruction::LocalGet(3),
+            Instruction::I32Store(mem_arg(0)),
+            Instruction::LocalGet(2),
+            Instruction::End,
+        ] {
+            f.instruction(&i);
+        }
         f
     }
 
@@ -1991,72 +2129,110 @@ impl Codegen {
         (f, sites)
     }
 
-    /// Enter a new region: save current bump pointer on the region stack.
-    ///
-    /// Region stack layout in linear memory:
-    /// - `mem[0]`: bump pointer
-    /// - `mem[8]`: region stack pointer (byte offset into the region stack area)
-    fn gen_region_enter(&self) -> Function {
-        // locals: 0 = new_sp
-        let mut f = Function::new(vec![(1, ValType::I32)]);
+    /// Move a string out of a region that ends:
+    /// `(handle: i32, start: i32, down: i32) -> handle: i32`. Copies what
+    /// is at `start` or above it to the end of the heap. The caller then
+    /// moves the copies down by `down` bytes ([`gen_region_keep`]), so the
+    /// new addresses are already those after that move.
+    fn gen_string_move(&self) -> (Function, Vec<(u32, u32)>) {
+        use wasm_encoder::BlockType::Empty;
+        // locals: 3 = bytes, 4 = length, 5 = new handle, 6 = new bytes
+        let mut f = Function::new(vec![(4, ValType::I32)]);
+        let mut sites = Vec::new();
+        let outside = |f: &mut Function, pointer: u32| {
+            f.instruction(&Instruction::LocalGet(pointer));
+            f.instruction(&Instruction::LocalGet(1));
+            f.instruction(&Instruction::I32LtU);
+        };
+        let alloc = |f: &mut Function, to: u32| {
+            f.instruction(&Instruction::I32Const(0));
+            f.instruction(&Instruction::Call(self.fn_bump_alloc()));
+            f.instruction(&Instruction::LocalSet(to));
+        };
 
-        // new_sp = mem[8] + 4
-        f.instruction(&Instruction::I32Const(8));
-        f.instruction(&Instruction::I32Load(mem_arg(0)));
-        f.instruction(&Instruction::I32Const(4));
-        f.instruction(&Instruction::I32Add);
-        f.instruction(&Instruction::LocalSet(0)); // new_sp
-
-        // mem[new_sp] = mem[0]  (save bump_ptr at stack position)
-        f.instruction(&Instruction::LocalGet(0)); // address = new_sp
-        f.instruction(&Instruction::I32Const(0));
-        f.instruction(&Instruction::I32Load(mem_arg(0))); // value = bump_ptr
-        f.instruction(&Instruction::I32Store(mem_arg(0))); // mem[new_sp] = bump_ptr
-
-        // mem[8] = new_sp  (update region stack pointer)
-        f.instruction(&Instruction::I32Const(8)); // address = 8
-        f.instruction(&Instruction::LocalGet(0)); // value = new_sp
-        f.instruction(&Instruction::I32Store(mem_arg(0))); // mem[8] = new_sp
-
+        // A string from before the region stays where it is.
+        outside(&mut f, 0);
+        f.instruction(&Instruction::If(Empty));
+        f.instruction(&Instruction::LocalGet(0));
+        f.instruction(&Instruction::Return);
         f.instruction(&Instruction::End);
+
+        f.instruction(&Instruction::LocalGet(0));
+        sites.push((carriers::FIELD_PTR, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Load(mem_arg(0)));
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::LocalGet(0));
+        sites.push((carriers::FIELD_LEN, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Load(mem_arg(4)));
+        f.instruction(&Instruction::LocalSet(4));
+
+        f.instruction(&Instruction::I32Const(STRING_SIZE as i32));
+        alloc(&mut f, 5);
+
+        // The bytes of a literal stay where they are too.
+        outside(&mut f, 3);
+        f.instruction(&Instruction::I32Eqz);
+        f.instruction(&Instruction::If(Empty));
+        f.instruction(&Instruction::LocalGet(4));
+        alloc(&mut f, 6);
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(3));
+        f.instruction(&Instruction::LocalGet(4));
+        f.instruction(&Instruction::MemoryCopy {
+            src_mem: 0,
+            dst_mem: 0,
+        });
+        f.instruction(&Instruction::LocalGet(6));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::LocalSet(3));
+        f.instruction(&Instruction::End);
+
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(3));
+        sites.push((carriers::FIELD_PTR, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Store(mem_arg(0)));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(4));
+        sites.push((carriers::FIELD_LEN, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Store(mem_arg(4)));
+        f.instruction(&Instruction::LocalGet(5));
+        f.instruction(&Instruction::LocalGet(2));
+        f.instruction(&Instruction::I32Sub);
+        f.instruction(&Instruction::End);
+        (f, sites)
+    }
+
+    /// Enter a new region: `() -> ()`. Its first word is the start of the
+    /// region around it ([`REGION_ADDR`]).
+    fn gen_region_enter(&self) -> Function {
+        let mut f = Function::new(vec![(1, ValType::I32)]);
+        for i in [
+            Instruction::I32Const(4),
+            Instruction::I32Const(0),
+            Instruction::Call(self.fn_bump_alloc()),
+            Instruction::LocalTee(0),
+            Instruction::I32Const(REGION_ADDR),
+            Instruction::I32Load(mem_arg(0)),
+            Instruction::I32Store(mem_arg(0)),
+            Instruction::I32Const(REGION_ADDR),
+            Instruction::LocalGet(0),
+            Instruction::I32Store(mem_arg(0)),
+            Instruction::End,
+        ] {
+            f.instruction(&i);
+        }
         f
     }
 
-    /// Exit region: overwrite everything that was allocated in it with
-    /// zeros, then restore the bump pointer from the region stack.
+    /// Exit the region: `() -> ()`. Overwrites everything that was
+    /// allocated in it with zeros and gives the memory back.
     fn gen_region_exit(&self) -> Function {
-        // locals: 0 = sp (current region stack pointer)
-        let mut f = Function::new(vec![(1, ValType::I32)]);
-
-        // sp = mem[8]
-        f.instruction(&Instruction::I32Const(8));
-        f.instruction(&Instruction::I32Load(mem_arg(0)));
-        f.instruction(&Instruction::LocalSet(0)); // sp
-
-        // memory.fill(mem[sp], 0, mem[0] - mem[sp])
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Load(mem_arg(0)));
-        f.instruction(&Instruction::I32Const(0));
+        let mut f = Function::new(vec![]);
+        // Keep nothing: what is kept starts at the end of the heap.
         f.instruction(&Instruction::I32Const(0));
         f.instruction(&Instruction::I32Load(mem_arg(0)));
-        f.instruction(&Instruction::LocalGet(0));
-        f.instruction(&Instruction::I32Load(mem_arg(0)));
-        f.instruction(&Instruction::I32Sub);
-        f.instruction(&Instruction::MemoryFill(0));
-
-        // mem[0] = mem[sp]  (restore bump_ptr)
-        f.instruction(&Instruction::I32Const(0)); // address = 0
-        f.instruction(&Instruction::LocalGet(0)); // address for load = sp
-        f.instruction(&Instruction::I32Load(mem_arg(0))); // value = mem[sp]
-        f.instruction(&Instruction::I32Store(mem_arg(0))); // mem[0] = saved_ptr
-
-        // mem[8] = sp - 4  (pop region stack)
-        f.instruction(&Instruction::I32Const(8)); // address = 8
-        f.instruction(&Instruction::LocalGet(0)); // sp
-        f.instruction(&Instruction::I32Const(4));
-        f.instruction(&Instruction::I32Sub); // sp - 4
-        f.instruction(&Instruction::I32Store(mem_arg(0))); // mem[8] = sp - 4
-
+        f.instruction(&Instruction::Call(self.fn_region_keep()));
         f.instruction(&Instruction::End);
         f
     }
@@ -2295,7 +2471,39 @@ impl Codegen {
     // -----------------------------------------------------------------------
 
     /// Compile an expression, appending instructions to a `Function`.
+    ///
+    /// A value that has to be erased, and that nothing uses up, has an
+    /// owner ([`LocalTracker::own`]). A borrow of it can only be in the
+    /// value of an expression whose type has room for a borrow. So the
+    /// first expression around it that has no such type ends its life.
     pub fn compile_expr(&mut self, func: &mut Function, expr: &Expr) {
+        let mark = self.locals.to_erase.len();
+        self.compile_kind(func, expr);
+        if self.locals.to_erase.len() > mark
+            && self.ty_of(expr).is_some_and(|ty| !may_hold_borrow(ty))
+        {
+            for (owner, ty) in self.locals.to_erase.split_off(mark).into_iter().rev() {
+                func.instruction(&Instruction::LocalGet(owner));
+                func.instruction(&Instruction::If(wasm_encoder::BlockType::Empty));
+                func.instruction(&Instruction::LocalGet(owner));
+                self.wipe_value(func, &ty);
+                func.instruction(&Instruction::End);
+            }
+        }
+    }
+
+    /// Compile an operand that the operation around it reads and uses up.
+    /// If it is a value to erase, it gets an owner without a name.
+    fn compile_read(&mut self, func: &mut Function, operand: &Expr) {
+        self.compile_expr(func, operand);
+        if let Some(ty) = self.ty_of(operand).filter(|ty| ty.is_linear()).cloned() {
+            let owner = self.locals.temp();
+            func.instruction(&Instruction::LocalTee(owner));
+            self.locals.own(owner, ty);
+        }
+    }
+
+    fn compile_kind(&mut self, func: &mut Function, expr: &Expr) {
         // Track instruction offset for debug info
         if let Some(debug) = &mut self.debug_info {
             // Note: We approximate WASM offset by counting instructions
@@ -2349,10 +2557,21 @@ impl Codegen {
                 else_branch,
             } => self.compile_if(func, cond, then_branch, else_branch),
             ExprKind::Region { name: _, body } => self.compile_region(func, body),
-            ExprKind::Borrow { inner, .. } | ExprKind::Deref(inner) => {
-                // Borrow/deref are identity at the WASM level
-                self.compile_expr(func, inner);
+            // Borrow/deref are identity at the WASM level. A borrow does not
+            // move its owner, and a borrowed temporary has no other owner.
+            ExprKind::Borrow { inner, .. } => {
+                let owner = match &inner.kind {
+                    ExprKind::Var(name) => self.locals.get(name),
+                    _ => None,
+                };
+                match owner {
+                    Some(owner) => {
+                        func.instruction(&Instruction::LocalGet(owner));
+                    }
+                    None => self.compile_read(func, inner),
+                }
             }
+            ExprKind::Deref(inner) => self.compile_expr(func, inner),
             // A value of a recursive type is the value of its unfolding,
             // which is a pointer to a heap cell (a sum, a pair): `fold`
             // and `unfold` change the type only (v2 plan rung E9).
@@ -2435,6 +2654,10 @@ impl Codegen {
             func.instruction(&Instruction::LocalGet(idx));
             // Mark linear local as consumed
             self.locals.mark_consumed(idx);
+            if self.locals.owners.contains(&idx) {
+                func.instruction(&Instruction::I32Const(0));
+                func.instruction(&Instruction::LocalSet(idx));
+            }
         } else if let Some(info) = self
             .user_fns
             .get(name)
@@ -2517,7 +2740,7 @@ impl Codegen {
     }
 
     fn compile_string_len(&mut self, func: &mut Function, inner: &Expr) {
-        self.compile_expr(func, inner);
+        self.compile_read(func, inner);
         func.instruction(&Instruction::Call(self.fn_string_len()));
     }
 
@@ -2609,19 +2832,17 @@ impl Codegen {
         let local_idx = self.locals.bind_typed(name, is_linear, local_ty);
         func.instruction(&Instruction::LocalSet(local_idx));
 
+        // A `let!` value is always used up. A `let` value can be left, on
+        // each path or on some.
+        let value_ty = self.ty_of(value).filter(|ty| ty.is_linear()).cloned();
+        if let Some(ty) = value_ty.filter(|_| !is_linear) {
+            self.locals.own(local_idx, ty);
+        }
+
         // Compile the body
         self.compile_expr(func, body);
 
         self.locals.restore(name, outer);
-
-        // Handle unconsumed linear locals (mode-aware):
-        // - Linear mode: Type checker already validated consumption, no action needed
-        // - Affine mode: Could emit implicit drop, but type checker allows it
-        //
-        // In both modes, the type checker has already validated correctness,
-        // so we don't need runtime enforcement here. This is a static property.
-        // Linear values are always enforced by the type checker.
-        // No runtime mode check needed — the dyadic property is per-binding.
     }
 
     /// Find free variables in an expression.
@@ -3563,24 +3784,202 @@ impl Codegen {
         func.instruction(&Instruction::End);
     }
 
-    /// A region gives its memory back, wiped, when it exits. When the
-    /// result is a pointer to a heap cell (a pair, a list, a closure), that
-    /// cell can be in this memory, so the memory goes to the enclosing
-    /// region instead, which wipes it when it exits.
+    /// A region gives its memory back, wiped, when it exits; what the
+    /// result needs of it moves to the enclosing region first.
     fn compile_region(&mut self, func: &mut Function, body: &Expr) {
         func.instruction(&Instruction::Call(self.fn_region_enter()));
         self.compile_expr(func, body);
-        if matches!(self.ty_of(body), Some(Ty::Base(_))) {
-            func.instruction(&Instruction::Call(self.fn_region_exit()));
-        } else {
-            // mem[8] = mem[8] - 4: pop the region stack only.
-            func.instruction(&Instruction::I32Const(8));
-            func.instruction(&Instruction::I32Const(8));
-            func.instruction(&Instruction::I32Load(mem_arg(0)));
-            func.instruction(&Instruction::I32Const(4));
-            func.instruction(&Instruction::I32Sub);
-            func.instruction(&Instruction::I32Store(mem_arg(0)));
+        let ty = self.ty_of(body).cloned();
+        self.leave_region(func, ty.as_ref());
+    }
+
+    /// End the innermost region. Its result, of type `ty`, is on the stack.
+    fn leave_region(&mut self, func: &mut Function, ty: Option<&Ty>) {
+        match ty {
+            Some(Ty::Base(_)) => {
+                func.instruction(&Instruction::Call(self.fn_region_exit()));
+            }
+            Some(ty) if can_move(ty) => {
+                // The copies go to the end of the heap, and from there to
+                // the start of the region.
+                let (start, end, down) =
+                    (self.locals.temp(), self.locals.temp(), self.locals.temp());
+                for i in [
+                    Instruction::I32Const(0),
+                    Instruction::I32Load(mem_arg(0)),
+                    Instruction::LocalTee(end),
+                    Instruction::I32Const(REGION_ADDR),
+                    Instruction::I32Load(mem_arg(0)),
+                    Instruction::LocalTee(start),
+                    Instruction::I32Sub,
+                    Instruction::LocalSet(down),
+                ] {
+                    func.instruction(&i);
+                }
+                self.move_value(func, ty, start, down);
+                func.instruction(&Instruction::LocalGet(end));
+                func.instruction(&Instruction::Call(self.fn_region_keep()));
+            }
+            // A closure, a borrow or a value of a recursive type: nothing
+            // says where all of its memory is. The memory goes to the
+            // enclosing region, which wipes it when it exits.
+            _ => {
+                for i in [
+                    Instruction::I32Const(REGION_ADDR),
+                    Instruction::I32Const(REGION_ADDR),
+                    Instruction::I32Load(mem_arg(0)),
+                    Instruction::I32Load(mem_arg(0)),
+                    Instruction::I32Store(mem_arg(0)),
+                ] {
+                    func.instruction(&i);
+                }
+            }
         }
+    }
+
+    /// Replace the value of type `ty` on the stack by a copy that does not
+    /// use the memory from the local `start` on. For the local `down`, see
+    /// [`Self::gen_string_move`].
+    fn move_value(&mut self, func: &mut Function, ty: &Ty, start: u32, down: u32) {
+        match ty {
+            Ty::String(_) => {
+                func.instruction(&Instruction::LocalGet(start));
+                func.instruction(&Instruction::LocalGet(down));
+                func.instruction(&Instruction::Call(self.fn_string_move()));
+            }
+            Ty::Region { inner, .. } => self.move_value(func, inner, start, down),
+            Ty::Prod { left, right } => {
+                let (second, size) = pair_layout(ty_to_valtype(left), ty_to_valtype(right));
+                let parts = [(&**left, 0), (&**right, second)];
+                self.move_cell(func, start, down, |gen, func, cell| {
+                    gen.move_parts(func, cell, size, &parts, start, down)
+                });
+            }
+            Ty::Tuple(elements) => {
+                let size = elements.len() as u64 * TUPLE_SLOT as u64;
+                let parts: Vec<(&Ty, u64)> = elements
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (t, i as u64 * TUPLE_SLOT as u64))
+                    .collect();
+                self.move_cell(func, start, down, |gen, func, cell| {
+                    gen.move_parts(func, cell, size, &parts, start, down)
+                });
+            }
+            Ty::Sum { left, right } => {
+                self.move_cell(func, start, down, |gen, func, cell| {
+                    let tag = Ty::Base(BaseTy::I32);
+                    let mut side = |func: &mut Function, payload: &Ty| {
+                        let payload_ty = ty_to_valtype(payload);
+                        let offset = sum_payload_offset(payload_ty);
+                        let size = offset + valtype_storage(payload_ty).0;
+                        let parts = [(&tag, 0), (payload, offset)];
+                        gen.move_parts(func, cell, size, &parts, start, down);
+                    };
+                    func.instruction(&Instruction::LocalGet(cell));
+                    func.instruction(&Instruction::I32Load(mem_arg(0))); // tag
+                    func.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
+                        ValType::I32,
+                    )));
+                    side(func, right);
+                    func.instruction(&Instruction::Else);
+                    side(func, left);
+                    func.instruction(&Instruction::End);
+                });
+            }
+            Ty::List(element) => {
+                self.move_cell(func, start, down, |gen, func, cell| {
+                    gen.move_list(func, cell, element, start, down)
+                });
+            }
+            // A scalar has no memory. (`can_move` refuses the others.)
+            _ => {}
+        }
+    }
+
+    /// Move the cell on the stack with `copy`, which leaves the address of
+    /// the copy. A cell from before the region stays where it is.
+    fn move_cell(
+        &mut self,
+        func: &mut Function,
+        start: u32,
+        down: u32,
+        copy: impl FnOnce(&mut Self, &mut Function, u32),
+    ) {
+        let cell = self.locals.temp();
+        func.instruction(&Instruction::LocalTee(cell));
+        func.instruction(&Instruction::LocalGet(start));
+        func.instruction(&Instruction::I32LtU);
+        func.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
+            ValType::I32,
+        )));
+        func.instruction(&Instruction::LocalGet(cell));
+        func.instruction(&Instruction::Else);
+        copy(self, func, cell);
+        func.instruction(&Instruction::LocalGet(down));
+        func.instruction(&Instruction::I32Sub);
+        func.instruction(&Instruction::End);
+    }
+
+    /// Copy the cell in the local `cell`: `size` bytes, with a part of a
+    /// type at each offset.
+    fn move_parts(
+        &mut self,
+        func: &mut Function,
+        cell: u32,
+        size: u64,
+        parts: &[(&Ty, u64)],
+        start: u32,
+        down: u32,
+    ) {
+        let copy = self.alloc_to_local(func, size);
+        for (ty, offset) in parts {
+            let valtype = ty_to_valtype(ty);
+            func.instruction(&Instruction::LocalGet(copy));
+            func.instruction(&Instruction::LocalGet(cell));
+            emit_typed_load(func, valtype, *offset);
+            self.move_value(func, ty, start, down);
+            emit_typed_store(func, valtype, *offset);
+        }
+        func.instruction(&Instruction::LocalGet(copy));
+    }
+
+    fn move_list(&mut self, func: &mut Function, cell: u32, element: &Ty, start: u32, down: u32) {
+        use wasm_encoder::BlockType::Empty;
+        // copy = list_new(length); for i in 0..length { append(copy, list[i]) }
+        let valtype = ty_to_valtype(element);
+        let (copy, i) = (self.locals.temp(), self.locals.temp());
+        func.instruction(&Instruction::LocalGet(cell));
+        func.instruction(&Instruction::I32Load(mem_arg(4))); // length
+        func.instruction(&Instruction::Call(self.fn_list_new()));
+        func.instruction(&Instruction::LocalSet(copy));
+        func.instruction(&Instruction::I32Const(0));
+        func.instruction(&Instruction::LocalSet(i));
+        func.instruction(&Instruction::Block(Empty));
+        func.instruction(&Instruction::Loop(Empty));
+        func.instruction(&Instruction::LocalGet(i));
+        func.instruction(&Instruction::LocalGet(cell));
+        func.instruction(&Instruction::I32Load(mem_arg(4)));
+        func.instruction(&Instruction::I32GeU);
+        func.instruction(&Instruction::BrIf(1));
+        func.instruction(&Instruction::LocalGet(copy));
+        func.instruction(&Instruction::LocalGet(cell));
+        func.instruction(&Instruction::LocalGet(i));
+        func.instruction(&Instruction::Call(self.fn_list_get()));
+        emit_from_slot(func, valtype);
+        self.move_value(func, element, start, down);
+        emit_to_slot(func, valtype);
+        // The copy has room for each element, so its address stays.
+        func.instruction(&Instruction::Call(self.fn_list_append()));
+        func.instruction(&Instruction::Drop);
+        func.instruction(&Instruction::LocalGet(i));
+        func.instruction(&Instruction::I32Const(1));
+        func.instruction(&Instruction::I32Add);
+        func.instruction(&Instruction::LocalSet(i));
+        func.instruction(&Instruction::Br(0));
+        func.instruction(&Instruction::End);
+        func.instruction(&Instruction::End);
+        func.instruction(&Instruction::LocalGet(copy));
     }
 
     /// Consume the value of type `ty` on the stack, and overwrite the
@@ -3690,7 +4089,12 @@ impl Codegen {
         for (i, expr) in exprs.iter().enumerate() {
             self.compile_expr(func, expr);
             if i < exprs.len() - 1 {
-                func.instruction(&Instruction::Drop);
+                match self.ty_of(expr).cloned() {
+                    Some(ty) => self.wipe_value(func, &ty),
+                    None => {
+                        func.instruction(&Instruction::Drop);
+                    }
+                }
             }
         }
     }
@@ -3703,8 +4107,8 @@ impl Codegen {
         match (op, operand) {
             // Strings are equal when their contents are.
             (BinOp::Eq | BinOp::Ne, _) if on_strings => {
-                self.compile_expr(func, left);
-                self.compile_expr(func, right);
+                self.compile_read(func, left);
+                self.compile_read(func, right);
                 func.instruction(&Instruction::Call(self.fn_string_eq()));
                 if op == BinOp::Ne {
                     func.instruction(&Instruction::I32Eqz);
@@ -3978,6 +4382,97 @@ fn emit_from_slot(func: &mut Function, ty: ValType) {
             func.instruction(&Instruction::I32WrapI64);
         }
     }
+}
+
+/// If the whole of a value of type `ty` can be copied: the type says what
+/// each part of its memory is.
+fn can_move(ty: &Ty) -> bool {
+    match ty {
+        Ty::Base(_) | Ty::String(_) => true,
+        Ty::Region { inner, .. } | Ty::List(inner) => can_move(inner),
+        Ty::Prod { left, right } | Ty::Sum { left, right } => can_move(left) && can_move(right),
+        Ty::Tuple(elements) => elements.len() > 2 && elements.iter().all(can_move),
+        _ => false,
+    }
+}
+
+/// Exit the region, but keep what was allocated from `kept` on:
+/// `(kept: i32) -> ()`. Moves that down to the start of the region, and
+/// overwrites the rest with zeros.
+fn gen_region_keep() -> Function {
+    // locals: 1 = start of the region, 2 = end of what is kept, moved
+    let mut f = Function::new(vec![(2, ValType::I32)]);
+    for i in [
+        Instruction::I32Const(REGION_ADDR),
+        Instruction::I32Const(REGION_ADDR),
+        Instruction::I32Load(mem_arg(0)),
+        Instruction::LocalTee(1),
+        Instruction::I32Load(mem_arg(0)),
+        Instruction::I32Store(mem_arg(0)),
+        // end = start + (mem[0] - kept)
+        Instruction::LocalGet(1),
+        Instruction::I32Const(0),
+        Instruction::I32Load(mem_arg(0)),
+        Instruction::I32Add,
+        Instruction::LocalGet(0),
+        Instruction::I32Sub,
+        Instruction::LocalSet(2),
+        // memory.copy(start, kept, end - start)
+        Instruction::LocalGet(1),
+        Instruction::LocalGet(0),
+        Instruction::LocalGet(2),
+        Instruction::LocalGet(1),
+        Instruction::I32Sub,
+        Instruction::MemoryCopy {
+            src_mem: 0,
+            dst_mem: 0,
+        },
+        // memory.fill(end, 0, mem[0] - end)
+        Instruction::LocalGet(2),
+        Instruction::I32Const(0),
+        Instruction::I32Const(0),
+        Instruction::I32Load(mem_arg(0)),
+        Instruction::LocalGet(2),
+        Instruction::I32Sub,
+        Instruction::MemoryFill(0),
+        // mem[0] = end
+        Instruction::I32Const(0),
+        Instruction::LocalGet(2),
+        Instruction::I32Store(mem_arg(0)),
+        Instruction::End,
+    ] {
+        f.instruction(&i);
+    }
+    f
+}
+
+/// Overwrite the whole heap with zeros and close every region: `() -> ()`.
+/// For a host, after a trap: nothing in the module runs then.
+fn gen_wipe() -> Function {
+    let mut f = Function::new(vec![]);
+    for i in [
+        Instruction::I32Const(HEAP_BASE_ADDR),
+        Instruction::I32Load(mem_arg(0)),
+        Instruction::I32Const(0),
+        Instruction::MemorySize(0),
+        Instruction::I32Const(PAGE_BITS),
+        Instruction::I32Shl,
+        Instruction::I32Const(HEAP_BASE_ADDR),
+        Instruction::I32Load(mem_arg(0)),
+        Instruction::I32Sub,
+        Instruction::MemoryFill(0),
+        Instruction::I32Const(0),
+        Instruction::I32Const(HEAP_BASE_ADDR),
+        Instruction::I32Load(mem_arg(0)),
+        Instruction::I32Store(mem_arg(0)),
+        Instruction::I32Const(REGION_ADDR),
+        Instruction::I32Const(0),
+        Instruction::I32Store(mem_arg(0)),
+        Instruction::End,
+    ] {
+        f.instruction(&i);
+    }
+    f
 }
 
 /// `fmod(x: f64, y: f64) -> f64`: the exact IEEE remainder with the sign
@@ -6458,8 +6953,9 @@ mod tests {
             carriers::parse_access_sites_payload(&payload).expect("access-sites payload parses");
         // string_new (2 stores) + string_len (1 load) + string_concat
         // (4 loads + 2 stores) + string_drop (2 loads + 2 stores) +
-        // string_eq (4 loads) = 17 typed accesses.
-        assert_eq!(entries.len(), 17);
+        // string_eq (4 loads) + string_move (2 loads + 2 stores) = 21
+        // typed accesses.
+        assert_eq!(entries.len(), 21);
 
         // Collect function bodies in index order + the import count so
         // entry.func_idx (imports-included space) maps to a body.

@@ -518,6 +518,16 @@ struct UserFnInfo {
 // Local variable tracker for a single function compilation
 // ---------------------------------------------------------------------------
 
+/// The values of a recursive type that are still to wipe: two locals, each
+/// with the first entry of a list, or 0. An entry is 8 bytes in the heap: a
+/// value, and the next entry.
+#[derive(Debug, Clone, Copy)]
+struct WipeList {
+    to_wipe: u32,
+    /// The entries to use again, so that a long chain needs only one.
+    free: u32,
+}
+
 /// Tracks local variable slots within a single WASM function.
 #[derive(Debug, Clone, Default)]
 struct LocalTracker {
@@ -654,6 +664,10 @@ pub struct Codegen {
     /// Local variable tracker for the function currently being compiled
     locals: LocalTracker,
 
+    /// The recursive types around the part that [`Self::wipe_value`] is
+    /// at: the name of each, and the locals with its [`WipeList`].
+    wiping: Vec<(SmolStr, WipeList)>,
+
     /// The checker's type for each expression (v2 plan rung E5). Typed
     /// instruction selection and layouts read it through [`Self::ty_of`].
     types: ExprTypes,
@@ -789,6 +803,7 @@ impl Codegen {
         Self {
             module: WasmModule::new(),
             locals: LocalTracker::default(),
+            wiping: Vec::new(),
             types: ExprTypes::new(),
             data_entries: Vec::new(),
             data_offset: 1024, // Start string data after metadata area
@@ -3983,8 +3998,7 @@ impl Codegen {
     }
 
     /// Consume the value of type `ty` on the stack, and overwrite the
-    /// strings in it with zeros. A value of a recursive type is wiped by
-    /// its region only: there is no drop function for each type yet.
+    /// strings in it with zeros.
     fn wipe_value(&mut self, func: &mut Function, ty: &Ty) {
         use wasm_encoder::BlockType::Empty;
         match ty {
@@ -3992,12 +4006,12 @@ impl Codegen {
                 func.instruction(&Instruction::Call(self.fn_string_drop()));
             }
             Ty::Region { inner, .. } => self.wipe_value(func, inner),
-            Ty::Prod { left, right } if ty.is_linear() => {
+            Ty::Prod { left, right } if self.has_strings(ty) => {
                 let (first, second) = (ty_to_valtype(left), ty_to_valtype(right));
                 let (second_offset, _) = pair_layout(first, second);
                 self.wipe_parts(func, &[(left, 0), (right, second_offset)]);
             }
-            Ty::Tuple(elements) if ty.is_linear() && elements.len() > 2 => {
+            Ty::Tuple(elements) if self.has_strings(ty) && elements.len() > 2 => {
                 let parts: Vec<(&Ty, u64)> = elements
                     .iter()
                     .enumerate()
@@ -4005,7 +4019,7 @@ impl Codegen {
                     .collect();
                 self.wipe_parts(func, &parts);
             }
-            Ty::Sum { left, right } if ty.is_linear() => {
+            Ty::Sum { left, right } if self.has_strings(ty) => {
                 let cell = self.locals.temp();
                 func.instruction(&Instruction::LocalTee(cell));
                 func.instruction(&Instruction::I32Load(mem_arg(0))); // tag
@@ -4015,7 +4029,7 @@ impl Codegen {
                 self.wipe_part(func, cell, left, sum_payload_offset(ty_to_valtype(left)));
                 func.instruction(&Instruction::End);
             }
-            Ty::List(element) if element.is_linear() => {
+            Ty::List(element) if self.has_strings(element) => {
                 // for i in (0..length).rev() { wipe(list[i]) }
                 let list = self.locals.temp();
                 let i = self.locals.temp();
@@ -4039,10 +4053,82 @@ impl Codegen {
                 func.instruction(&Instruction::End);
                 func.instruction(&Instruction::End);
             }
+            // The values of the type inside each other can be a long chain,
+            // so this is a loop with a list, not a function that calls
+            // itself.
+            Ty::Mu { var, body } if self.has_strings(ty) => {
+                let value = self.locals.temp();
+                let entry = self.locals.temp();
+                let list = WipeList {
+                    to_wipe: self.locals.temp(),
+                    free: self.locals.temp(),
+                };
+                func.instruction(&Instruction::LocalSet(value));
+                for local in [list.to_wipe, list.free] {
+                    func.instruction(&Instruction::I32Const(0));
+                    func.instruction(&Instruction::LocalSet(local));
+                }
+                func.instruction(&Instruction::LocalGet(value));
+                self.wipe_later(func, list);
+                func.instruction(&Instruction::Loop(Empty));
+                func.instruction(&Instruction::LocalGet(list.to_wipe));
+                func.instruction(&Instruction::LocalTee(entry));
+                func.instruction(&Instruction::I32Load(mem_arg(0)));
+                move_entry(func, entry, list.to_wipe, list.free);
+                self.wiping.push((var.clone(), list));
+                self.wipe_value(func, body);
+                self.wiping.pop();
+                func.instruction(&Instruction::LocalGet(list.to_wipe));
+                func.instruction(&Instruction::BrIf(0));
+                func.instruction(&Instruction::End);
+            }
+            Ty::Var(name) => match self.wiping.iter().rfind(|(var, _)| var == name) {
+                Some(&(_, list)) => self.wipe_later(func, list),
+                None => {
+                    func.instruction(&Instruction::Drop);
+                }
+            },
             _ => {
                 func.instruction(&Instruction::Drop);
             }
         }
+    }
+
+    /// If a value of type `ty` has strings to wipe. Inside a recursive type
+    /// that has some, each value of the type itself has too.
+    fn has_strings(&self, ty: &Ty) -> bool {
+        let inside = |ty: &Ty| self.has_strings(ty);
+        ty.is_linear()
+            || match ty {
+                Ty::Var(name) => self.wiping.iter().any(|(var, _)| var == name),
+                Ty::Region { inner, .. } | Ty::List(inner) | Ty::Mu { body: inner, .. } => {
+                    inside(inner)
+                }
+                Ty::Prod { left, right } | Ty::Sum { left, right } => inside(left) || inside(right),
+                Ty::Tuple(elements) => elements.iter().any(inside),
+                _ => false,
+            }
+    }
+
+    /// Consume the value on the stack, and put it on the list.
+    fn wipe_later(&mut self, func: &mut Function, list: WipeList) {
+        use wasm_encoder::BlockType::Empty;
+        let value = self.locals.temp();
+        func.instruction(&Instruction::LocalSet(value));
+        func.instruction(&Instruction::LocalGet(list.free));
+        func.instruction(&Instruction::I32Eqz);
+        func.instruction(&Instruction::If(Empty));
+        let new = self.alloc_to_local(func, 8);
+        func.instruction(&Instruction::LocalGet(new));
+        func.instruction(&Instruction::LocalSet(list.free));
+        func.instruction(&Instruction::End);
+        // A new entry has 0 for the next one: the heap is 0 where nothing
+        // was allocated.
+        func.instruction(&Instruction::LocalGet(list.free));
+        func.instruction(&Instruction::LocalTee(new));
+        func.instruction(&Instruction::LocalGet(value));
+        func.instruction(&Instruction::I32Store(mem_arg(0)));
+        move_entry(func, new, list.free, list.to_wipe);
     }
 
     /// Consume the cell on the stack, and wipe its parts: each one is a
@@ -4056,7 +4142,7 @@ impl Codegen {
     }
 
     fn wipe_part(&mut self, func: &mut Function, cell: u32, ty: &Ty, offset: u64) {
-        if ty.is_linear() {
+        if self.has_strings(ty) {
             func.instruction(&Instruction::LocalGet(cell));
             emit_typed_load(func, ty_to_valtype(ty), offset);
             self.wipe_value(func, ty);
@@ -4381,6 +4467,23 @@ fn emit_from_slot(func: &mut Function, ty: ValType) {
         _ => {
             func.instruction(&Instruction::I32WrapI64);
         }
+    }
+}
+
+/// Move `entry` from the start of one list to the start of another, see
+/// [`WipeList`]. All three are locals.
+fn move_entry(func: &mut Function, entry: u32, from: u32, to: u32) {
+    for i in [
+        Instruction::LocalGet(entry),
+        Instruction::I32Load(mem_arg(4)),
+        Instruction::LocalSet(from),
+        Instruction::LocalGet(entry),
+        Instruction::LocalGet(to),
+        Instruction::I32Store(mem_arg(4)),
+        Instruction::LocalGet(entry),
+        Instruction::LocalSet(to),
+    ] {
+        func.instruction(&i);
     }
 }
 

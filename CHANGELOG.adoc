@@ -16,6 +16,18 @@ or as a borrowed temporary is `+PromiseDiscarded+`, as is a projection or
 a pattern that leaves out a promised part (`+let! n = 5 in (n, 1).1+`). A `+let+` of a value
 with no promise can still be dropped. No mechanised proof covers the rule.
 
+* *Breaking, soundness*: a `+let!+` value could be lost in a function call
+(`+fn f(x: I32): I32 = 2+`, then `+let! a = 1 in f(a)+`), by a `+let+` of a
+call whose function makes the promise itself, or through `+copy+`. The
+checker now finds from the body of each function if it always uses its
+argument exactly once (`+PromiseNotKept+`), and `+copy+` of a promised value
+is `+PromiseCopied+`. A function known only by its type cannot take a
+promised argument that is not linear (`+PromiseToUnknown+`), and a function
+whose result has a promise cannot be passed on (`+PromiseHidden+`). An
+`+extern+` function takes over what it gets. Gate:
+`+src/ephapax-cli/tests/promise_through_calls.rs+`; the core of the rule is
+proved in `+formal/Promise.v+` and compared with this checker.
+
 Because `+drop+` now erases, a borrow used after its owner is used up would
 read a cleared string. That is now `+BorrowOutlivesOwner+`
 (`+let b = &s in (drop(s); String.len(b))+`). No mechanised proof covers

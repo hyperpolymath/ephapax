@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MPL-2.0
+// Owner: Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+
+//! A `let!` value that goes through a function call or into `copy` keeps its
+//! promise. The rule is that of `formal/Promise.v`; the differential test in
+//! `ephapax-typing` compares small programs with it. These tests have what
+//! that comparison does not reach: named functions, several parameters,
+//! recursion, type parameters, `extern` functions and imports.
+
+use ephapax_desugar::desugar;
+use ephapax_parser::parse_surface_module;
+use ephapax_typing::{
+    type_check_module, type_check_module_with_registry, ModuleRegistry, TypeError,
+};
+
+fn check(src: &str) -> Result<(), TypeError> {
+    let surface = parse_surface_module(src, "t").unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    let core = desugar(&surface).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    type_check_module(&core).map_err(|e| e.error)
+}
+
+#[track_caller]
+fn accepted(src: &str) {
+    if let Err(e) = check(src) {
+        panic!("rejected: {e}\n{src}");
+    }
+}
+
+/// `want` is the name of the error and the binding whose value would be lost.
+#[track_caller]
+fn rejected(src: &str, want: (&str, &str)) {
+    use TypeError::*;
+    let got = match check(src) {
+        Ok(()) => panic!("accepted, want {want:?}\n{src}"),
+        Err(PromiseCopied { origin }) => ("copied", origin),
+        Err(PromiseNotKept { origin, .. }) => ("not kept", origin),
+        Err(PromiseToUnknown { origin }) => ("unknown", origin),
+        Err(PromiseHidden { origin }) => ("hidden", origin),
+        Err(PromiseLost { origin, .. }) => ("lost", origin),
+        Err(PromiseDiscarded { origin }) => ("discarded", origin),
+        Err(e) => panic!("want {want:?}, got {e:?}\n{src}"),
+    };
+    assert_eq!((got.0, got.1.as_str()), want, "{src}");
+}
+
+#[test]
+fn copy_of_a_promised_value() {
+    rejected(
+        "fn main(): I32 = let! a = 1 in let p = copy(a) in 2",
+        ("copied", "a"),
+    );
+    rejected(
+        "fn main(): I32 = let! a = 1 in let b = a in copy(b).0",
+        ("copied", "a"),
+    );
+    accepted("fn main(): I32 = let a = 1 in copy(a).0");
+    accepted("fn main(): I32 = let! p = copy(1) in p.0");
+}
+
+#[test]
+fn a_function_must_use_the_argument_exactly_once() {
+    let main = "fn main(): I32 = let! a = 1 in f(a)";
+    for ignores in [
+        "fn f(x: I32): I32 = 2",
+        "fn f(x: I32): I32 = if true then x else 2",
+        "fn f(x: I32): I32 = x + x",
+        "fn f(x: I32): I32 = let y = x in 2",
+        "fn g(x: I32): I32 = 2\nfn f(x: I32): I32 = g(x)",
+    ] {
+        rejected(&format!("{ignores}\n{main}"), ("not kept", "a"));
+        // The same function is fine for a value with no promise.
+        accepted(&format!("{ignores}\nfn main(): I32 = let a = 1 in f(a)"));
+    }
+    for uses in [
+        "fn f(x: I32): I32 = x",
+        "fn f(x: I32): I32 = x + 1",
+        "fn f(x: I32): I32 = if true then x else x + 2",
+        "fn f(x: I32): I32 = let y = x in y",
+        // The order of the declarations does not matter.
+        "fn f(x: I32): I32 = g(x)\nfn g(x: I32): I32 = x * 2",
+    ] {
+        accepted(&format!("{uses}\n{main}"));
+    }
+}
+
+#[test]
+fn a_promise_comes_back_out_of_a_call() {
+    let id = "fn id(x: I32): I32 = x\nfn main(): I32 = let! a = 1 in";
+    rejected(&format!("{id} let b = id(a) in 2"), ("lost", "a"));
+    accepted(&format!("{id} let b = id(a) in b"));
+    accepted(&format!("{id} let b = id(a) + 1 in 2"));
+
+    // Only the argument that is in the result.
+    let first = "fn first(x: I32, y: I32): (I32, I32) = (x, y + 1)\nfn main(): I32 =";
+    rejected(
+        &format!("{first} let! a = 1 in first(a, 2).1"),
+        ("discarded", "a"),
+    );
+    accepted(&format!("{first} let! a = 1 in first(a, 2).0"));
+    accepted(&format!("{first} let! a = 1 in let p = first(2, a) in 3"));
+}
+
+#[test]
+fn a_promise_that_a_function_makes_itself() {
+    let make = "fn make(): I32 = let! a = 1 in a\nfn main(): I32 =";
+    rejected(&format!("{make} let b = make() in 2"), ("lost", "make()"));
+    accepted(&format!("{make} let b = make() in b"));
+    accepted("fn make(): I32 = let a = 1 in a\nfn main(): I32 = let b = make() in 2");
+    // The 8-node program that the differential test is too small for.
+    rejected(
+        "fn main(): I32 = region r { let s = (fn(n: I32) -> let! x = String.new@r(\"a\") in x)(1) in 1 }",
+        ("lost", "x"),
+    );
+}
+
+#[test]
+fn a_function_with_some_of_its_arguments_holds_their_promises() {
+    let add = "fn add(x: I32, y: I32): I32 = x + y\nfn main(): I32 = let! a = 1 in";
+    rejected(&format!("{add} let g = add(a) in 2"), ("lost", "a"));
+    accepted(&format!("{add} let g = add(a) in g(2)"));
+    let twice = check(&format!("{add} let g = add(a) in g(2) + g(3)"));
+    assert!(
+        matches!(twice, Err(TypeError::LinearVariableReused(_))),
+        "{twice:?}"
+    );
+}
+
+#[test]
+fn functions_that_call_themselves_or_each_other() {
+    accepted(
+        "fn down(n: I32, x: I32): I32 = if n == 0 then x else down(n - 1, x)\n\
+         fn main(): I32 = let! a = 1 in down(3, a)",
+    );
+    rejected(
+        "fn down(n: I32, x: I32): I32 = if n == 0 then 0 else down(n - 1, x)\n\
+         fn main(): I32 = let! a = 1 in down(3, a)",
+        ("not kept", "a"),
+    );
+    rejected(
+        "fn p(n: I32, x: I32): I32 = if n == 0 then x else q(n - 1, x)\n\
+         fn q(n: I32, x: I32): I32 = if n == 0 then 7 else p(n - 1, x)\n\
+         fn main(): I32 = let! a = 1 in p(3, a)",
+        ("not kept", "a"),
+    );
+}
+
+#[test]
+fn promises_inside_recursive_data() {
+    let list = "data L = Nil | Cons(I32, L)\n\
+        fn sum(l: L): I32 = match l of | Nil => 0 | Cons(h, t) => h + sum(t) end\n\
+        fn tail(l: L): I32 = match l of | Nil => 0 | Cons(h, t) => sum(t) end\n\
+        fn app(a: L, b: L): L = match a of | Nil => b | Cons(h, t) => Cons(h, app(t, b)) end\n\
+        fn main(): I32 = let! a = 1 in";
+    accepted(&format!("{list} sum(Cons(a, Nil))"));
+    accepted(&format!("{list} sum(Cons(2, Cons(3, Cons(a, Nil))))"));
+    accepted(&format!("{list} sum(app(Cons(2, Cons(a, Nil)), Nil))"));
+    rejected(&format!("{list} tail(Cons(a, Nil))"), ("not kept", "a"));
+    rejected(
+        &format!("{list} let l = app(Cons(2, Cons(a, Nil)), Nil) in 2"),
+        ("lost", "a"),
+    );
+}
+
+#[test]
+fn a_promised_unit_value_inside_recursive_data() {
+    let list = "data L = Nil | Cons((), L)\n\
+        fn len(l: L): I32 = match l of | Nil => 0 | Cons(h, t) => 1 + len(t) end\n\
+        fn main(): I32 = let! u = () in";
+    rejected(&format!("{list} len(Cons(u, Nil))"), ("not kept", "u"));
+    rejected(
+        &format!("{list} len(Cons((), Cons(u, Nil)))"),
+        ("not kept", "u"),
+    );
+}
+
+#[test]
+fn a_type_parameter_passes_every_part_on() {
+    let id = "fn id<T>(x: T): T = x\nfn main(): I32 = let! a = 1 in";
+    accepted(&format!("{id} id(a)"));
+    accepted(&format!("{id} id((a, 2)).0"));
+    rejected(&format!("{id} id((a, 2)).1"), ("discarded", "a"));
+    rejected(&format!("{id} let b = id((a, 2)) in 3"), ("lost", "a"));
+}
+
+#[test]
+fn a_function_that_is_known_by_its_type_only() {
+    let call = "fn call(f: I32 -> I32): I32 = let! a = 1 in f(a)\nfn main(): I32 = 0";
+    rejected(call, ("unknown", "a"));
+    let apply = "fn apply(f: I32 -> I32): I32 = f(1)\nfn main(): I32 =";
+    accepted(&format!("{apply} apply(fn(x: I32) -> 2)"));
+    rejected(
+        &format!("{apply} apply(fn(x: I32) -> let! a = x in a)"),
+        ("hidden", "a"),
+    );
+    // Bound with `let`, it is known.
+    accepted("fn main(): I32 = let! a = 1 in let f = fn(x: I32) -> x in f(a)");
+    rejected(
+        "fn main(): I32 = let! a = 1 in let f = fn(x: I32) -> 2 in f(a)",
+        ("not kept", "a"),
+    );
+}
+
+#[test]
+fn an_extern_function_takes_over_what_it_gets() {
+    accepted(
+        "extern \"c\" { fn close(fd: I32, how: I32): I32 }\n\
+         fn main(): I32 = let! a = 1 in close(a, 0)",
+    );
+}
+
+#[test]
+fn an_imported_function_is_known_by_its_body() {
+    let core = |src: &str| {
+        let surface = parse_surface_module(src, "t").unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        desugar(&surface).unwrap_or_else(|e| panic!("{e:?}\n{src}"))
+    };
+    let mut registry = ModuleRegistry::new();
+    let lib = "module lib\npub fn id(x: I32): I32 = x\npub fn zero(x: I32): I32 = 0";
+    type_check_module_with_registry(&core(lib), &mut registry).expect("lib");
+    let mut check = |import: &str, call: &str| {
+        let src = format!("module app\n{import}\nfn main(): I32 = let! a = 1 in {call}");
+        type_check_module_with_registry(&core(&src), &mut registry).map_err(|e| e.error)
+    };
+    for import in ["import lib", "import lib (id, zero)"] {
+        assert_eq!(check(import, "id(a)"), Ok(()));
+        let lost = check(import, "zero(a)");
+        assert!(
+            matches!(lost, Err(TypeError::PromiseNotKept { .. })),
+            "{lost:?}"
+        );
+    }
+}

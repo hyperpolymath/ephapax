@@ -99,13 +99,15 @@ fix that leaves its entry behind.
 
 | Difference | Up to 6 nodes | Up to 7 nodes (run once, not in CI) |
 | --- | --- | --- |
-| Rust accepts a program that loses a `let!` value | 5 of 5701 | 59 of 43222 |
-| Rust accepts, verdict `Refused` | 26 | 318 |
+| Rust accepts a program that loses a `let!` value | 0 of 5701 | 0 of 43222 |
+| Rust accepts, verdict `Refused` | 0 | 0 |
 | Rust rejects, verdict `Typed` | 7 | 108 |
 
+The 7 are all one choice: Rust takes a string parameter for a promise, so a
+function has to use it even when the caller made no promise.
+
 What the test cannot see: borrows, regions, effects, recursion, lists, and
-anything that needs a larger program. A promised string returned from a
-function is one known loss that needs more nodes. Number negation in Rust
+anything that needs a larger program. Number negation in Rust
 stands for the successor here, since both use up one number.
 
 To rebuild `verdicts.txt` after the list of programs or the judgment changes,

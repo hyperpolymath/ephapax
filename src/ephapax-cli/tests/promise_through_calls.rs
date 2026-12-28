@@ -230,3 +230,24 @@ fn an_imported_function_is_known_by_its_body() {
         );
     }
 }
+
+/// The search for what a function does has to end. The binder of a `case` or
+/// a `match` makes a promise of its own, a new one at each check of the body.
+#[test]
+fn a_recursive_function_that_gives_back_a_binder() {
+    let programs = [
+        "fn f(s: String@r, n: I32): String@r = match s of | x => if n == 0 then x else f(x, n - 1) end",
+        "fn f(s: String@r + String@r, n: I32): String@r = case s of inl(x) -> if n == 0 then x else f(inl[String@r](x), n - 1) inr(y) -> y end",
+        "fn f(s: (String@r, I32), n: I32): String@r = match s of | (x, y) => if n == 0 then x else f((x, y), n - 1) end",
+        "fn f(s: String@r, n: I32): String@r = match s of | x => if n == 0 then x else g(x, n - 1) end\nfn g(s: String@r, n: I32): String@r = match s of | x => if n == 0 then x else f(x, n - 1) end",
+    ];
+    for src in programs {
+        let core =
+            ephapax_parser::parse_module(src, "t").unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(type_check_module(&core).map_err(|e| e.error)));
+        let wait = std::time::Duration::from_secs(60);
+        assert_eq!(result.recv_timeout(wait), Ok(Ok(())), "{src}");
+        accepted(src);
+    }
+}

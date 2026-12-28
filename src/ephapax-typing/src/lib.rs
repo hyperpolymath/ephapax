@@ -402,10 +402,13 @@ impl Body {
     /// Where the promise on `place` of parameter `i` is in the value.
     fn out(&self, i: usize, place: &[Step]) -> Vec<Vec<Step>> {
         let from = (self.params[i], place.to_vec());
-        let here = self.promises.iter();
-        here.filter(|p| p.from.as_ref() == Some(&from))
-            .map(|p| p.path.clone())
-            .collect()
+        let mut out: Vec<Vec<Step>> = Vec::new();
+        for p in &self.promises {
+            if p.from.as_ref() == Some(&from) && !out.contains(&p.path) {
+                out.push(p.path.clone());
+            }
+        }
+        out
     }
 
     /// The marks of a function with this body. `kept` has what was found
@@ -428,10 +431,22 @@ impl Body {
             Some((id, _)) => !self.params.contains(id),
             None => true,
         };
+        // The id of a binding in the body is another one at each check, and
+        // `find_marks` ends when the marks are the same as before.
+        let mut gives: Vec<Promise> = Vec::new();
+        for p in self.promises.iter().filter(|p| own(p)) {
+            let p = Promise {
+                from: None,
+                ..p.clone()
+            };
+            if !gives.contains(&p) {
+                gives.push(p);
+            }
+        }
         Marks {
             given: 0,
             params: kept,
-            gives: self.promises.iter().filter(|p| own(p)).cloned().collect(),
+            gives,
             result: self.marks,
             no_body: false,
         }

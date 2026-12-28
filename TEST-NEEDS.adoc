@@ -4,26 +4,26 @@
 
 === Current State — CRG C ACHIEVED (2026-04-04)
 
-* Unit tests: 365 pass / 0 fail (across 17 active workspace crates +
+* Unit tests: 429 pass / 0 fail (across 17 active workspace crates +
 `+tests/fuzz+`; count from
 `+cargo test --workspace --lib -- --list | grep ': test$'+`)
 * Integration tests: `+src/ephapax-cli/tests/integration.rs+`
-(parse->type-check, 18 tests)
+(parse->type-check, 24 tests)
 * Conformance tests: `+src/ephapax-cli/tests/conformance.rs+` (spec
-compliance, 16 tests)
+compliance, 17 tests)
 * E2E/WASM tests: `+src/ephapax-cli/tests/wasm_e2e.rs+`
-(parse->type-check->compile->wasmtime, 13 tests)
+(parse->type-check->compile->wasmtime, 15 tests)
 * Property-based tests: `+src/ephapax-cli/tests/property_tests.rs+`
 (proptest, 6 properties)
 * Contract/invariant tests: `+src/ephapax-cli/tests/contract_tests.rs+`
-(type system invariants, 13 tests)
+(type system invariants, 14 tests)
 * Aspect tests: `+src/ephapax-cli/tests/aspect_tests.rs+` (security,
-performance, correctness, 13 tests)
+performance, correctness, 10 tests)
 * Benchmarks: `+src/ephapax-parser/benches/parse_bench.rs+`,
 `+src/ephapax-vram-cache/benches/cache_bench.rs+`
-* Total: *647 tests* (`+cargo test --workspace --all-targets+`);
+* Total: *680 tests* (`+cargo test --workspace --all-targets+`);
 pass/fail enforced by `+rust-ci.yml+`
-* Documented all-target tests: 647
+* Documented all-target tests: 680
 
 === CRG Testing Taxonomy — Status
 
@@ -83,7 +83,7 @@ eliminator-fork invariant + its gated capstone, per PROOF-NEEDS.adoc §4)
 ==== Build & Execution
 
 * [x] cargo build — compiles
-* [x] cargo test –workspace –all-targets — 647 pass, 0 fail
+* [x] cargo test –workspace –all-targets — 680 pass, 0 fail
 * [x] idris2/ephapax-parse-tests.ipkg — compiles AND runs green
 (2026-07-07, idris2 0.8.0 + zig-built libephapax_tokbuf.so); CI-gated
 compile-only by abi-verify.yml `+idris2-parse-front+` (runtime run stays

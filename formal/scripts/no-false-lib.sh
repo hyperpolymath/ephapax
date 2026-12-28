@@ -59,14 +59,19 @@ nofalse_decls() { awk -v prefix="$1" -f "$NOFALSE_DIR/coq-decls.awk" "$2"; }
 # Run from the load-path root. Prints "hidden" when Coq reports that the name
 # was not found, "closed" when it is closed under the global context, and
 # otherwise "open" followed by Coq's output.
+#
+# The tests on $out are bash pattern matches, not `printf ... | grep -q`: the
+# callers set pipefail, and grep -q closes the pipe at its first match, so on a
+# large output printf dies of SIGPIPE and the pipeline reads as "no match"
+# (which "!" would turn into a pass). Do not turn them back into pipes.
 nofalse_sealed_check() {
-  local out
+  local out nl=$'\n'
   out=$(printf 'From %s Require %s.\nPrint Assumptions %s.\n' "$1" "$2" "$3" \
         | coqtop -quiet -R . "$1" 2>&1 || true)
-  if printf '%s\n' "$out" | grep -qF "The reference $3 was not found"; then
+  if [[ $out == *"The reference $3 was not found"* ]]; then
     echo hidden
-  elif printf '%s\n' "$out" | grep -qF 'Closed under the global context' \
-       && ! printf '%s\n' "$out" | grep -qE '^Axioms:|Error'; then
+  elif [[ $out == *'Closed under the global context'* \
+          && $nl$out != *"$nl"Axioms:* && $out != *Error* ]]; then
     echo closed
   else
     echo open; printf '%s\n' "$out"

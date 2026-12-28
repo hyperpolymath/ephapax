@@ -87,6 +87,26 @@ f=$(frag d_unclosed_sec $'Section S.\nLemma x : True. Proof. exact I. Qed.')
 if nofalse_decls P "$f" >/dev/null 2>&1; then bad "unclosed Section accepted"; else ok; fi
 
 
+# --- sealed-module verdict on large outputs (no Coq needed) -------------
+# A stub coqtop prints more than a pipe buffer holds (64 KiB), with the
+# deciding text first. A verdict read through `printf ... | grep -q` gets
+# SIGPIPE here and, under pipefail, comes out wrong. The first case is the
+# dangerous one: an axiom listing must never be reported closed.
+FILLER=$(awk 'BEGIN { for (i = 0; i < 4000; i++) print "ax" i " : forall f g : nat -> nat, f = g -> False" }')
+if [ "${#FILLER}" -gt 131072 ]; then ok; else bad "large-output filler is only ${#FILLER} bytes"; fi
+expect_verdict() { # name coqtop-output expected
+  local got
+  got=$(coqtop() { cat > /dev/null; printf '%s\n' "$BIG"; }
+        BIG=$2; nofalse_sealed_check P Sealed P.M.x)
+  got=${got%%$'\n'*}
+  if [ "$got" = "$3" ]; then ok; else bad "sealed verdict $1: expected $3, got $got"; fi
+}
+expect_verdict v_big_axioms $'Axioms:\n'"$FILLER"$'\nClosed under the global context' open
+expect_verdict v_big_axioms_later $'Closed under the global context\nAxioms:\n'"$FILLER" open
+expect_verdict v_big_error $'Error: anomaly\n'"$FILLER"$'\nClosed under the global context' open
+expect_verdict v_big_closed $'Closed under the global context\n'"$FILLER" closed
+expect_verdict v_big_hidden $'Error: The reference P.M.x was not found\n'"$FILLER" hidden
+
 # --- sealed-module census (needs coqc/coqtop; CI installs Coq first) ----
 # An exposed field of a ":"-sealed module that uses a standard-library axiom
 # must be reported open; a hidden field must be reported hidden; an exposed
@@ -116,7 +136,8 @@ COQ
     else bad "sealed census names: $names"; fi
     for c in "M.uses_funext open" "M.clean closed" "M.café closed" "M.hidden hidden"; do
       read -r nm want <<< "$c"
-      got=$(cd "$T/coq" && nofalse_sealed_check NFT Sealed "NFT.Sealed.$nm" | head -1)
+      got=$(cd "$T/coq" && nofalse_sealed_check NFT Sealed "NFT.Sealed.$nm")
+      got=${got%%$'\n'*} # first line; "| head -1" could kill the check with SIGPIPE
       if [ "$got" = "$want" ]; then ok; else bad "sealed check $nm: expected $want, got $got"; fi
     done
   else

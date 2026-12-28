@@ -51,13 +51,35 @@
 //! on (`passes_value_on`). A discarded statement or a borrowed temporary
 //! that carries a promise is `PromiseDiscarded`.
 //!
-//! This is conservative for calls: a linear result of `f(s)` carries the
-//! promise of `s`, because the signature does not say whether it holds `s`.
-//! It is permissive for a value that is not linear by type: to pass it to a
-//! function is a use, whatever the function does with it. An index into a
-//! list with a promised element is rejected, as the index is not known.
-//! No mechanised proof covers this rule. Coq `T_Let` requires that every
-//! `let` is consumed, so the formal model has no affine `let` yet.
+//! `copy` of a value with a promise is `PromiseCopied`. An index into a list
+//! with a promised element is rejected, as the index is not known.
+//!
+//! ## 1c. The promise goes through a call
+//!
+//! `Marks` says what a function does with promises: for each place in each
+//! parameter, if the body always uses the value there exactly once, and
+//! where in the result the value can then be; and which promises the body
+//! puts in the result itself. The checker finds the marks from the body, by
+//! a check of the body with a promise on the parameter (`promises_kept`,
+//! `find_marks`). They stand for the marks on the arrow in
+//! `formal/Promise.v`; `Ty::Fun` does not have them.
+//!
+//! | The function | A promised argument |
+//! |--------------|---------------------|
+//! | A name of this module or of an import, a lambda, a `let` of one | As its marks say, or `PromiseNotKept` |
+//! | Known by its type only (a parameter, a part of a pair, the result of an `if`) | Only a linear argument with the promise on the whole value, or `PromiseToUnknown` |
+//! | `extern` | Accepted: the foreign code takes it over |
+//!
+//! A function with a promise of its own in the result cannot go where only
+//! its type is known (`PromiseHidden`). A function with some of its
+//! arguments holds their promises. In a recursive type, `Step::Inside`
+//! stands for every place from the second level on.
+//!
+//! `formal/Promise.v` proves the rule for a core language, and
+//! `tests/promise_differential.rs` compares this checker with it. Nothing
+//! proves this code itself. Several parameters, recursion, type parameters,
+//! `extern` and imports are tested, not proved
+//! (`ephapax-cli/tests/promise_through_calls.rs`).
 //!
 //! ## 2. Branch Agreement (if/case arms)
 //!

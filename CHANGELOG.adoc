@@ -52,10 +52,26 @@ CI job).
 * *Fixed*: a region that returns a heap value (a pair, a list, a closure)
 gave the memory of that value back for reuse. Its memory now goes to the
 enclosing region.
-* *Not covered*: string literals (they are in the wasm file), a value of a
-recursive type or a string consumed other than by `+drop+` or
-`+String.concat+` (erased by region exit only), memory outside every region
-that is not dropped, a program that traps, and the interpreter.
+* *Early erasure*: compiled code now erases a string as soon as nothing can use
+it any more: when an operation uses it up, when it is thrown away, or when its
+`+let+` ends, also on a path that did not use it. If a borrow of it can still
+be in use, that is when the expression with the borrow ends. A region
+that returns a pair, a tuple, a sum, a list or a string moves that value out
+and erases the rest. (It kept all of its memory.) What a closure or a value of
+a recursive type keeps in memory is erased when `+main+` ends.
+Gate: `+src/ephapax-cli/tests/erase_at_end_of_life.rs+`.
+* *After a trap*: a module now exports `+__ephapax_wipe+`, which erases its heap.
+`+ephapax run+` calls it. *Any other host must call it* when a call into the
+module fails, because nothing inside the module runs then. All handles from
+before are dead after it.
+* *Fixed*: more than about 250 regions open at the same time (a recursive
+function with a region in it) overwrote the program's memory with no error, and
+gave wrong results. There is no such limit now.
+* *Fixed*: a program could use 64 KiB of memory only. It now takes more when it
+needs it, up to the 16 MiB that the module declares.
+* *Not covered*: string literals (they are in the wasm file), a string given to
+an `+extern+` function (the host owns it; erased when its region ends), a value
+of a recursive type before `+main+` or its region ends, and the interpreter.
 
 ==== v2 plan rungs E0 + E1 in the Rust implementation (2026-11-09)
 

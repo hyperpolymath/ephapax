@@ -4548,7 +4548,7 @@ fn at_known_places(ty: &Ty, promises: &[Promise]) -> Vec<Promise> {
 /// If a value of type `ty` can have a borrow in it. The type of a closure
 /// does not say what it captured, and a type variable can stand for a
 /// borrow.
-fn may_hold_borrow(ty: &Ty) -> bool {
+pub fn may_hold_borrow(ty: &Ty) -> bool {
     match ty {
         Ty::Borrow { .. } | Ty::Fun { .. } | Ty::Effectful { .. } | Ty::Var(_) | Ty::Unif(_) => {
             true

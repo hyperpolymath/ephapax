@@ -475,13 +475,9 @@ fn unscoped(rest: &str) -> String {
     format!("fn main(): I32 =\n  let! s = String.concat(String.new(\"TOP\"), String.new(\"SECRET\")) in\n  {rest}\n")
 }
 
-#[test]
-fn the_memory_scan_finds_a_string_that_is_not_dropped() {
-    // The control: without it, the tests below could pass on any program.
-    let (n, memory) = run(&unscoped("String.len(s)"));
-    assert_eq!(n, 9);
-    assert_eq!(count(&memory, "TOPSECRET"), 1);
-}
+// The control for these searches of the memory is
+// `the_host_erases_after_a_trap` in `erase_at_end_of_life.rs`: a string that
+// is still in use at a trap is found.
 
 #[test]
 fn drop_erases_the_bytes() {

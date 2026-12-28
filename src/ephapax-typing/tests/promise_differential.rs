@@ -88,101 +88,126 @@ enum E {
 type Programs = Rc<Vec<(R, T)>>;
 type Memo = HashMap<(usize, Vec<T>), Programs>;
 
+type Found = Vec<(R, T)>;
+
+fn with(ctx: &[T], t: &T) -> Vec<T> {
+    let mut inner = ctx.to_vec();
+    inner.push(t.clone());
+    inner
+}
+
 /// Every program of `n` nodes that is well typed when promises and use are
-/// ignored.
+/// ignored. The order is the order of the verdict file.
 fn programs(memo: &mut Memo, n: usize, ctx: &[T]) -> Programs {
     let key = (n, ctx.to_vec());
     if let Some(found) = memo.get(&key) {
         return found.clone();
     }
-    let with = |t: &T| {
-        let mut inner = ctx.to_vec();
-        inner.push(t.clone());
-        inner
-    };
-    let mut out: Vec<(R, T)> = Vec::new();
-    let mut add = |e: E, t: T| out.push((Rc::new(e), t));
+    let mut out = Found::new();
     if n == 1 {
-        add(E::Num, T::Num);
-        add(E::New, T::Str);
-        for (i, t) in ctx.iter().rev().enumerate() {
-            add(E::Var(i), t.clone());
-        }
-    }
-    if n >= 2 {
+        leaves(ctx, &mut out);
+    } else {
         for (e, t) in programs(memo, n - 1, ctx).iter() {
-            let e = || e.clone();
-            match t {
-                T::Pair(a, b) => {
-                    add(E::Fst(e()), (**a).clone());
-                    add(E::Snd(e()), (**b).clone());
-                }
-                T::Str => add(E::Len(e()), T::Num),
-                T::Num => add(E::Succ(e()), T::Num),
-                _ => {}
-            }
-            if t.linear() {
-                add(E::Drop(e()), T::Unit);
-            } else if *t == T::Num {
-                add(E::Copy(e()), T::Pair(Rc::new(T::Num), Rc::new(T::Num)));
-            }
-            if t.small() {
-                let (t, other) = (Rc::new(t.clone()), Rc::new(T::Num));
-                add(E::Inl(T::Num, e()), T::Sum(t.clone(), other.clone()));
-                add(E::Inr(T::Num, e()), T::Sum(other, t));
-            }
+            one_part(e, t, &mut out);
         }
-        for a in [T::Num, T::Str] {
-            for (b, t) in programs(memo, n - 1, &with(&a)).iter() {
-                if t.small() || *t == T::Unit {
-                    add(
-                        E::Fn(a.clone(), b.clone()),
-                        T::Fun(Rc::new(a.clone()), Rc::new(t.clone())),
-                    );
-                }
-            }
-        }
+        functions(memo, n - 1, ctx, &mut out);
         for k in 1..n - 1 {
             for (a, ta) in programs(memo, k, ctx).iter() {
-                for (b, tb) in programs(memo, n - 1 - k, &with(ta)).iter() {
-                    add(E::Let(a.clone(), b.clone()), tb.clone());
-                    add(E::LetB(a.clone(), b.clone()), tb.clone());
-                }
+                bindings(memo, n - 1 - k, ctx, (a, ta), &mut out);
                 for (b, tb) in programs(memo, n - 1 - k, ctx).iter() {
-                    let both = || (a.clone(), b.clone());
-                    if let T::Fun(arg, result) = ta {
-                        if **arg == *tb {
-                            add(E::App(both().0, both().1), (**result).clone());
-                        }
-                    }
-                    if ta.small() && tb.small() {
-                        let t = T::Pair(Rc::new(ta.clone()), Rc::new(tb.clone()));
-                        add(E::Pair(both().0, both().1), t);
-                    }
-                    if *ta == T::Str && *tb == T::Str {
-                        add(E::Cat(both().0, both().1), T::Str);
-                    }
-                    if ta == tb {
-                        add(E::If(true, both().0, both().1), ta.clone());
-                        add(E::If(false, both().0, both().1), ta.clone());
-                    }
+                    two_parts((a, ta), (b, tb), &mut out);
                 }
-                if let T::Sum(l, r) = ta {
-                    for j in 1..n - 1 - k {
-                        let right = programs(memo, n - 1 - k - j, &with(r));
-                        for (x, tx) in programs(memo, j, &with(l)).iter() {
-                            for (y, _) in right.iter().filter(|(_, ty)| ty == tx) {
-                                add(E::Case(a.clone(), x.clone(), y.clone()), tx.clone());
-                            }
-                        }
-                    }
-                }
+                cases(memo, n - 1 - k, ctx, (a, ta), &mut out);
             }
         }
     }
     let out = Rc::new(out);
     memo.insert(key, out.clone());
     out
+}
+
+fn leaves(ctx: &[T], out: &mut Found) {
+    out.push((Rc::new(E::Num), T::Num));
+    out.push((Rc::new(E::New), T::Str));
+    for (i, t) in ctx.iter().rev().enumerate() {
+        out.push((Rc::new(E::Var(i)), t.clone()));
+    }
+}
+
+fn one_part(e: &R, t: &T, out: &mut Found) {
+    let mut add = |made: E, t: T| out.push((Rc::new(made), t));
+    let e = || e.clone();
+    match t {
+        T::Pair(a, b) => {
+            add(E::Fst(e()), (**a).clone());
+            add(E::Snd(e()), (**b).clone());
+        }
+        T::Str => add(E::Len(e()), T::Num),
+        T::Num => add(E::Succ(e()), T::Num),
+        _ => {}
+    }
+    if t.linear() {
+        add(E::Drop(e()), T::Unit);
+    } else if *t == T::Num {
+        add(E::Copy(e()), T::Pair(Rc::new(T::Num), Rc::new(T::Num)));
+    }
+    if t.small() {
+        let (t, other) = (Rc::new(t.clone()), Rc::new(T::Num));
+        add(E::Inl(T::Num, e()), T::Sum(t.clone(), other.clone()));
+        add(E::Inr(T::Num, e()), T::Sum(other, t));
+    }
+}
+
+fn functions(memo: &mut Memo, n: usize, ctx: &[T], out: &mut Found) {
+    for a in [T::Num, T::Str] {
+        for (b, t) in programs(memo, n, &with(ctx, &a)).iter() {
+            if t.small() || *t == T::Unit {
+                let made = E::Fn(a.clone(), b.clone());
+                let arrow = T::Fun(Rc::new(a.clone()), Rc::new(t.clone()));
+                out.push((Rc::new(made), arrow));
+            }
+        }
+    }
+}
+
+fn bindings(memo: &mut Memo, n: usize, ctx: &[T], (a, ta): (&R, &T), out: &mut Found) {
+    for (b, tb) in programs(memo, n, &with(ctx, ta)).iter() {
+        out.push((Rc::new(E::Let(a.clone(), b.clone())), tb.clone()));
+        out.push((Rc::new(E::LetB(a.clone(), b.clone())), tb.clone()));
+    }
+}
+
+fn two_parts((a, ta): (&R, &T), (b, tb): (&R, &T), out: &mut Found) {
+    let mut add = |made: E, t: T| out.push((Rc::new(made), t));
+    let (a, b) = (|| a.clone(), || b.clone());
+    match ta {
+        T::Fun(arg, result) if **arg == *tb => add(E::App(a(), b()), (**result).clone()),
+        _ => {}
+    }
+    if ta.small() && tb.small() {
+        let t = T::Pair(Rc::new(ta.clone()), Rc::new(tb.clone()));
+        add(E::Pair(a(), b()), t);
+    }
+    if *ta == T::Str && *tb == T::Str {
+        add(E::Cat(a(), b()), T::Str);
+    }
+    if ta == tb {
+        add(E::If(true, a(), b()), ta.clone());
+        add(E::If(false, a(), b()), ta.clone());
+    }
+}
+
+fn cases(memo: &mut Memo, n: usize, ctx: &[T], (s, ts): (&R, &T), out: &mut Found) {
+    let T::Sum(l, r) = ts else { return };
+    for j in 1..n {
+        let right = programs(memo, n - j, &with(ctx, r));
+        for (x, tx) in programs(memo, j, &with(ctx, l)).iter() {
+            for (y, _) in right.iter().filter(|(_, ty)| ty == tx) {
+                let made = E::Case(s.clone(), x.clone(), y.clone());
+                out.push((Rc::new(made), tx.clone()));
+            }
+        }
+    }
 }
 
 /// The closed programs that give a number or unit, smallest first.

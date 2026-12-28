@@ -28,9 +28,9 @@ ask() {
       echo "Eval vm_compute in map verdict programs."; } > "$v"
     coqc -q -R "$3" Ephapax "$v" > "$2.out"
     grep -oE "Typed|Loses|Refused" "$2.out" > "$2.verdicts"
-    [ "$(wc -l < "$2.verdicts")" -eq "$(wc -l < "$2")" ]
+    [[ "$(wc -l < "$2.verdicts")" -eq "$(wc -l < "$2")" ]]
   ' _ "$work" {} "$formal" || status=1
-  if [ "$status" -eq 0 ]; then
+  if [[ "$status" -eq 0 ]]; then
     for part in "$work"/part????; do paste -d ' ' "$part.verdicts" "$part"; done
   else
     echo "verdicts.sh: a part failed" >&2
@@ -39,11 +39,11 @@ ask() {
   return "$status"
 }
 
-if [ "${1:-}" = --check ]; then
+if [[ "${1:-}" = --check ]]; then
   now=$(mktemp)
   trap 'rm -f "$now"' EXIT
   cut -d ' ' -f 2- "$here/verdicts.txt" | ask > "$now"
-  [ -s "$now" ]
+  [[ -s "$now" ]]
   diff "$here/verdicts.txt" "$now"
   echo "verdicts.txt matches PromiseCheck.v ($(wc -l < "$now") programs)"
 else

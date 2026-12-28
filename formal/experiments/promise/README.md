@@ -9,7 +9,8 @@ accepts cannot lose a `let!` value silently.
 Theory, ungraded. The statements exist twice, in [Promise.agda](Promise.agda)
 and [Promise.v](../../Promise.v). They were matched by hand using the table
 below. No machine compares the two. No decision on D2 or D13 follows from this.
-The Rust checker does not implement this judgment.
+The Rust checker does not implement this judgment. A test compares the two on
+small programs, see below.
 
 ## The rule
 
@@ -69,8 +70,54 @@ test, a call of the value, or taking the value apart.
   progress or preservation theorem here.
 - A plain `let` may drop a string. Losing an unpromised value is allowed, and
   whether its memory is freed is not addressed.
-- Nothing links this judgment to the Rust checker. That needs a differential
-  test.
+- The Rust checker is compared by testing, not by proof.
+
+## The Rust checker, compared
+
+[PromiseCheck.v](../../PromiseCheck.v) turns the finer judgment into a program
+and proves what its answers mean. It is in Rocq only.
+
+| Verdict | Meaning | Proved by |
+| --- | --- | --- |
+| `Typed` | The finer judgment accepts the program. | `verdict_typed` |
+| `Loses` | A run loses a `let!` value, so no notion of promise gives it a type. | `verdict_loses` |
+| `Refused` | Neither was shown. The checker is not proved complete. | nothing |
+
+[verdicts.txt](verdicts.txt) holds the verdict on every closed program of up to
+6 nodes that gives a number or unit: 5701 programs with pairs, sums, functions
+as values, `if`, `case`, strings and `copy`.
+
+- `bash verdicts.sh --check` recomputes the verdicts from the proofs. It needs
+  the compiled `.vo` files.
+- `cargo test -p ephapax-typing --test promise_differential` lists the same
+  programs again, runs the Rust checker on each, and compares.
+
+The differences known today are in
+[rust-disagreements.txt](../../../src/ephapax-typing/tests/rust-disagreements.txt).
+The list has to match exactly. A new difference fails the test, and so does a
+fix that leaves its entry behind.
+
+| Difference | Up to 6 nodes | Up to 7 nodes (run once, not in CI) |
+| --- | --- | --- |
+| Rust accepts a program that loses a `let!` value | 5 of 5701 | 59 of 43222 |
+| Rust accepts, verdict `Refused` | 26 | 318 |
+| Rust rejects, verdict `Typed` | 7 | 108 |
+
+What the test cannot see: borrows, regions, effects, recursion, lists, and
+anything that needs a larger program. A promised string returned from a
+function is one known loss that needs more nodes. Number negation in Rust
+stands for the successor here, since both use up one number.
+
+To rebuild `verdicts.txt` after the list of programs or the judgment changes,
+run this from the repository root:
+
+```bash
+PROGRAMS=/tmp/programs.txt cargo test -p ephapax-typing --test promise_differential -- --ignored write_programs
+```
+
+```bash
+bash formal/experiments/promise/verdicts.sh < /tmp/programs.txt > /tmp/verdicts.txt && mv /tmp/verdicts.txt formal/experiments/promise/verdicts.txt
+```
 
 ## Running it
 

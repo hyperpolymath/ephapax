@@ -130,11 +130,14 @@ impl FreeVarAnalysis {
             | ExprKind::Deref(inner)
             | ExprKind::Fst(inner)
             | ExprKind::Snd(inner)
-            | ExprKind::StringLen(inner) => {
+            | ExprKind::StringLen(inner)
+            | ExprKind::SecretErase(inner) => {
                 Self::collect(inner, free, bound);
             }
 
-            ExprKind::Pair { left, right } | ExprKind::StringConcat { left, right } => {
+            ExprKind::Pair { left, right }
+            | ExprKind::StringConcat { left, right }
+            | ExprKind::SecretEq { left, right } => {
                 Self::collect(left, free, bound);
                 Self::collect(right, free, bound);
             }

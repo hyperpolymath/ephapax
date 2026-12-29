@@ -4,6 +4,22 @@ All notable changes to Ephapax are documented here.
 
 === https://github.com/hyperpolymath/ephapax/compare/v0.8.0...HEAD[Unreleased]
 
+==== The type `+Secret+`: its rules (2026-12-29)
+
+Step 1 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. Gate:
+`+src/ephapax-cli/tests/secret_type.rs+`. No mechanised proof covers the rules.
+
+* The type `+Secret@r+`, with `+Secret.eq(&a, &b)+` and `+Secret.erase(k)+`. A
+program cannot read a secret as text, make one or copy one, and must bind it
+with `+let!+` and erase it on every path. An `+extern+` function can only borrow
+one. The compiler checks the rules and *refuses to run or compile* a program
+with a secret: there is no code for one yet.
+* *Breaking*: `+Secret+` is a reserved name.
+* *Breaking, soundness*: `+match f(x) of | _ => a end+` did not check or run
+`+f(x)+`, not even if there was no `+f+`. It now does both. The same is true for
+the pattern `+()+`. A literal in the only arm of a `+match+` was not compared:
+`+match f(1) of | 7 => 5 end+` was 5. That is now a missing case.
+
 ==== The promise of `+let!+` follows the value, and `+drop+` erases (2026-12-26)
 
 Gate: `+src/ephapax-cli/tests/promise_and_erasure.rs+`.

@@ -135,11 +135,14 @@ impl LivenessAnalysis {
             | ExprKind::Deref(inner)
             | ExprKind::Fst(inner)
             | ExprKind::Snd(inner)
-            | ExprKind::StringLen(inner) => {
+            | ExprKind::StringLen(inner)
+            | ExprKind::SecretErase(inner) => {
                 Self::compute(inner, live);
             }
 
-            ExprKind::Pair { left, right } | ExprKind::StringConcat { left, right } => {
+            ExprKind::Pair { left, right }
+            | ExprKind::StringConcat { left, right }
+            | ExprKind::SecretEq { left, right } => {
                 Self::compute(left, live);
                 Self::compute(right, live);
             }

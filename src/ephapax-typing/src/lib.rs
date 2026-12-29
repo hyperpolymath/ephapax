@@ -253,6 +253,140 @@ pub enum TypeError {
     /// `extern "abi" { fn ... }` declarations are the only FFI path.
     #[error("Raw `__ffi(\"{0}\", ...)` is not supported: declare the function in a typed `extern \"abi\" {{ fn ... }}` block and call it by name")]
     RawFfiNotSupported(SmolStr),
+
+    // ===== Secrets (docs/specs/SECRET-TYPE-PROPOSAL.adoc) =====
+    /// A plain `let` holds a secret.
+    #[error("`{0}` is or holds a secret, so bind it with `let!`, not `let`. Then the compiler checks that every path erases it. Try `let! {0} = ...`")]
+    SecretNeedsLetBang(Var),
+
+    /// `let! k = ...`, or a parameter, whose secret is not used up.
+    #[error("`{0}` is or holds a secret, and it is still there at the end of its scope. Erase it with `Secret.erase({0})` (or `drop({0})`, if it only holds a secret), or hand it on")]
+    SecretNotErased(Var),
+
+    /// `(key(); 1)`, or `let _ = key()`.
+    #[error("This value is or holds a secret, and it is thrown away here, so nothing shows that it is erased. Bind it with `let! k = ...`, and end with `Secret.erase(k)`")]
+    SecretThrownAway,
+
+    /// `f(&key())`
+    #[error("This lends a secret that has no name, so nothing can erase it afterwards. Bind it first: `let! k = ...`, then use `&k`, and end with `Secret.erase(k)`")]
+    SecretLentUnnamed,
+
+    /// A `String` where a secret is needed.
+    #[error("A `String` cannot be used as a `Secret`. A secret comes only from an `extern` function, so that it is never written in the source code")]
+    SecretFromString,
+
+    /// A secret where a `String` is needed.
+    #[error("A program has no way to read a `Secret` as text. Pass `&k` to an `extern` function that needs the bytes, or compare it with `Secret.eq(&a, &b)`")]
+    SecretAsText,
+
+    /// A secret where a borrow of one is needed.
+    #[error("Only lend the secret here: write `&k`, not `k`. You still own it afterwards, and erase it yourself")]
+    SecretNotLent,
+
+    /// `==` or `!=` on secrets.
+    #[error("Compare secrets with `Secret.eq(&a, &b)`, not with `==` or `!=`: it always reads every byte, so its time does not show where two secrets differ")]
+    SecretEquality,
+
+    /// `copy` of a secret.
+    #[error("A secret cannot be copied: there would be a second one to erase. Lend it with `&k` instead")]
+    SecretCopied,
+
+    /// `Secret.erase` of something else.
+    #[error("`Secret.erase` needs a secret that you own, but this has type {0:?}. For a list, a pair or a `data` value that holds secrets, use `drop(x)`")]
+    SecretEraseOther(Ty),
+
+    /// `Secret.eq` of something else.
+    #[error(
+        "`Secret.eq` compares two borrowed secrets, `Secret.eq(&a, &b)`, but this has type {0:?}"
+    )]
+    SecretEqOther(Ty),
+
+    /// A secret goes to, or comes from, an effect handler.
+    #[error("A secret cannot go through an effect: nothing checks that the handler erases it. Pass it to a function instead")]
+    SecretInEffect,
+
+    /// An `extern` function with a parameter that takes a secret.
+    #[error("`{function}` is an `extern` function, so it can only borrow a secret: the program must erase it. Declare the parameter as `{param}: &Secret@r`")]
+    SecretToExtern { function: Var, param: Var },
+
+    /// An `extern` function with a secret inside its result.
+    #[error("The `extern` function `{0}` can give a secret only as its whole result: `fn {0}(...): Secret@r`")]
+    SecretInExternResult(Var),
+
+    /// `main` with a secret in its type.
+    #[error("`main` cannot take or return a secret: the program must erase it itself")]
+    SecretInMain,
+
+    /// An error in the copy of a generic function for some type arguments.
+    #[error("The generic function `{copy}` is used with a secret here, but its body does not allow that. {error}")]
+    InCopy { copy: Var, error: Box<TypeError> },
+}
+
+impl TypeError {
+    /// The error that says more, if this one is about a secret.
+    fn about_secret(self) -> Self {
+        let better = match &self {
+            TypeError::TypeMismatch {
+                expected: want,
+                found: got,
+            }
+            | TypeError::AnnotationMismatch {
+                declared: want,
+                actual: got,
+            }
+            | TypeError::ConstructorMismatch {
+                declared: want,
+                actual: got,
+                ..
+            } => secret_clash(want, got),
+            TypeError::LinearPatternDiscard(ty) if ty.owns_secret() => {
+                Some(TypeError::SecretThrownAway)
+            }
+            TypeError::CannotCopyLinear(ty) if ty.owns_secret() => Some(TypeError::SecretCopied),
+            _ => None,
+        };
+        better.unwrap_or(self)
+    }
+
+    /// The error for the binding `name` of type `ty` that is not used up.
+    fn not_consumed(name: &Var, ty: &Ty) -> Self {
+        if ty.owns_secret() {
+            TypeError::SecretNotErased(name.clone())
+        } else {
+            TypeError::LinearVariableNotConsumed(name.clone())
+        }
+    }
+}
+
+/// If the value of a `let` is a name such as `__some`, which the desugarer
+/// gives to the fields of a constructor. The `let` is then the variable of
+/// a pattern (`| Some(k) => ...`), and not one that the program can write
+/// as `let!`. The name has the promise to use the fields once, and the
+/// variable takes it over.
+fn of_pattern(value: &Expr) -> bool {
+    matches!(&value.kind, ExprKind::Var(name) if name.starts_with("__"))
+}
+
+/// Where the type `want` and the type `got` differ, if a secret is on one
+/// side there.
+fn secret_clash(want: &Ty, got: &Ty) -> Option<TypeError> {
+    match (want, got) {
+        (Ty::Secret(_), Ty::String(_)) => Some(TypeError::SecretFromString),
+        (Ty::String(_), Ty::Secret(_)) => Some(TypeError::SecretAsText),
+        (Ty::Borrow { inner, .. }, Ty::Secret(_)) => match **inner {
+            Ty::Secret(_) => Some(TypeError::SecretNotLent),
+            Ty::String(_) => Some(TypeError::SecretAsText),
+            _ => None,
+        },
+        (Ty::Borrow { inner: a, .. }, Ty::Borrow { inner: b, .. }) | (Ty::List(a), Ty::List(b)) => {
+            secret_clash(a, b)
+        }
+        (Ty::Prod { left: a, right: b }, Ty::Prod { left: c, right: d })
+        | (Ty::Sum { left: a, right: b }, Ty::Sum { left: c, right: d }) => {
+            secret_clash(a, c).or_else(|| secret_clash(b, d))
+        }
+        _ => None,
+    }
 }
 
 /// A type error with source location.
@@ -856,7 +990,7 @@ fn subst_tys(ty: &Ty, subst: &HashMap<SmolStr, Ty>) -> Ty {
     match ty {
         Ty::Var(v) => subst.get(v).cloned().unwrap_or_else(|| ty.clone()),
         Ty::Base(_) | Ty::Unif(_) => ty.clone(),
-        Ty::String(_) => ty.clone(),
+        Ty::String(_) | Ty::Secret(_) => ty.clone(),
         Ty::Ref { linearity, inner } => Ty::Ref {
             linearity: *linearity,
             inner: Box::new(subst_tys(inner, subst)),
@@ -1265,6 +1399,9 @@ pub struct TypeChecker {
     /// Next fresh unification variable ID.
     next_unif: u32,
     wildcard_obligations: Vec<(Span, Ty)>,
+    /// `(where, type, error)`: an error if the type owns a secret. The type
+    /// can be known only at the end of the body.
+    secret_obligations: Vec<(Span, Ty, TypeError)>,
     /// The must-use bindings whose values can be in the value of the
     /// expression being checked, and where, in the order of their uses. Each form
     /// that gives the value a new owner, or ends its life, cuts the list
@@ -1311,6 +1448,7 @@ impl TypeChecker {
             generic_calls: Vec::new(),
             next_unif: 0,
             wildcard_obligations: Vec::new(),
+            secret_obligations: Vec::new(),
             carried: Vec::new(),
             marks: None,
             applied: false,
@@ -1334,6 +1472,7 @@ impl TypeChecker {
 
     /// Construct a SpannedTypeError at the given span.
     fn at(&self, span: Span, error: TypeError) -> SpannedTypeError {
+        let error = error.about_secret();
         SpannedTypeError { error, span }
     }
 
@@ -1521,6 +1660,9 @@ impl TypeChecker {
     /// expression's span.
     pub fn check(&mut self, expr: &Expr) -> Result<Ty, SpannedTypeError> {
         let ty = self.check_function(expr)?;
+        if self.depth == 0 {
+            self.secrets_kept()?;
+        }
         // From here on a function is known by its type only.
         if self.depth > 0 {
             if let Some(promise) = self.marks.take().as_ref().and_then(|m| m.hidden()) {
@@ -1653,7 +1795,7 @@ impl TypeChecker {
         if entry.used || !entry.demands_consumption() {
             None
         } else if entry.ty.is_linear() {
-            Some(self.at(s, TypeError::LinearVariableNotConsumed(name.clone())))
+            Some(self.at(s, TypeError::not_consumed(name, &self.resolve(&entry.ty))))
         } else {
             self.promise_lost(s, name, entry.promises.clone())
         }
@@ -1739,6 +1881,8 @@ impl TypeChecker {
             ExprKind::Drop(inner) => self.check_drop(s, inner),
             ExprKind::Copy(inner) => self.check_copy(s, inner),
             ExprKind::StringLen(inner) => self.check_string_len(s, inner),
+            ExprKind::SecretEq { left, right } => self.check_secret_eq(left, right),
+            ExprKind::SecretErase(inner) => self.check_secret_erase(s, inner),
             ExprKind::LetLin {
                 name,
                 ty,
@@ -1922,6 +2066,7 @@ impl TypeChecker {
 
         match (&left_ty, &right_ty) {
             (Ty::String(r1), Ty::String(r2)) if r1 == r2 => Ok(Ty::String(r1.clone())),
+            (Ty::Secret(_), _) | (_, Ty::Secret(_)) => Err(self.at(s, TypeError::SecretAsText)),
             _ => Err(self.at(
                 s,
                 TypeError::TypeMismatch {
@@ -1954,7 +2099,10 @@ impl TypeChecker {
             // parameters. A written annotation binds none.
             let declared = &self.instantiate(declared.clone()).0;
             self.unify(s, declared, &value_ty).map_err(|error| {
-                if matches!(error.error, TypeError::LinearPatternDiscard(_)) {
+                if matches!(
+                    error.error,
+                    TypeError::LinearPatternDiscard(_) | TypeError::SecretThrownAway
+                ) {
                     return error;
                 }
                 let actual = self.resolve(&value_ty);
@@ -1979,6 +2127,14 @@ impl TypeChecker {
             value_ty
         };
 
+        if name == "_" {
+            // `a; b` too.
+            self.no_secret(value.span, &resolved_ty, TypeError::SecretThrownAway);
+        } else if !name.starts_with('#') && !of_pattern(value) {
+            // The name `#<constructor>` is the whole body of its `let`.
+            let error = TypeError::SecretNeedsLetBang(name.clone());
+            self.no_secret(s, &resolved_ty, error);
+        }
         let shadowed = self
             .ctx
             .bind_scoped(name.clone(), resolved_ty, BindingForm::Let);
@@ -2087,6 +2243,7 @@ impl TypeChecker {
         let wildcard_obligations = self.wildcard_obligations.clone();
         let next_unif = self.next_unif;
         let checked_in_body = self.checked_in_body.len();
+        let secret_obligations = self.secret_obligations.clone();
         let instantiations = self.instantiations.clone();
         let result = check(self);
         self.ctx = ctx;
@@ -2097,6 +2254,7 @@ impl TypeChecker {
         self.wildcard_obligations = wildcard_obligations;
         self.next_unif = next_unif;
         self.checked_in_body.truncate(checked_in_body);
+        self.secret_obligations = secret_obligations;
         self.instantiations = instantiations;
         self.marks = None;
         result
@@ -2153,7 +2311,7 @@ impl TypeChecker {
 
         if let Some(entry) = self.ctx.end_scope(param, shadowed) {
             if entry.demands_consumption() && !entry.used {
-                return Err(self.at(s, TypeError::LinearVariableNotConsumed(param.clone())));
+                return Err(self.at(s, TypeError::not_consumed(param, &self.resolve(&entry.ty))));
             }
         }
 
@@ -2461,6 +2619,7 @@ impl TypeChecker {
                 let mark = self.carried.len();
                 let inner_ty = self.check(inner)?;
                 self.no_promise_discarded(inner.span, mark)?;
+                self.no_secret(inner.span, &inner_ty, TypeError::SecretLentUnnamed);
                 Ok(Ty::Borrow {
                     inner: Box::new(inner_ty),
                     mutable,
@@ -2497,9 +2656,56 @@ impl TypeChecker {
         })
     }
 
+    /// An error if `ty` owns a secret, when the types of this body are
+    /// known: see [`TypeChecker::secrets_kept`].
+    fn no_secret(&mut self, s: Span, ty: &Ty, error: TypeError) {
+        self.secret_obligations.push((s, ty.clone(), error));
+    }
+
+    /// The end of a body: the first of [`TypeChecker::no_secret`] that does
+    /// not hold.
+    fn secrets_kept(&mut self) -> Result<(), SpannedTypeError> {
+        for (span, ty, error) in std::mem::take(&mut self.secret_obligations) {
+            if self.resolve(&ty).owns_secret() {
+                return Err(self.at(span, error));
+            }
+        }
+        Ok(())
+    }
+
+    /// `Secret.eq(&a, &b)`. The two secrets can be of different regions.
+    fn check_secret_eq(&mut self, left: &Expr, right: &Expr) -> Result<Ty, SpannedTypeError> {
+        for side in [left, right] {
+            let ty = self.check(side)?;
+            let ty = self.resolve(&ty);
+            match &ty {
+                Ty::Borrow { inner, .. } if matches!(**inner, Ty::Secret(_)) => {}
+                Ty::Secret(_) => return Err(self.at(side.span, TypeError::SecretNotLent)),
+                _ => return Err(self.at(side.span, TypeError::SecretEqOther(ty))),
+            }
+        }
+        Ok(Ty::Base(BaseTy::Bool))
+    }
+
+    /// `Secret.erase(a)`
+    fn check_secret_erase(&mut self, s: Span, inner: &Expr) -> Result<Ty, SpannedTypeError> {
+        let ty = self.check(inner)?;
+        match self.resolve(&ty) {
+            Ty::Secret(_) => Ok(Ty::Base(BaseTy::Unit)),
+            other => Err(self.at(s, TypeError::SecretEraseOther(other))),
+        }
+    }
+
     fn check_string_len(&mut self, s: Span, inner: &Expr) -> Result<Ty, SpannedTypeError> {
         let inner_ty = self.check(inner)?;
 
+        let read = match &inner_ty {
+            Ty::Borrow { inner, .. } => inner,
+            other => other,
+        };
+        if let Ty::Secret(_) = read {
+            return Err(self.at(s, TypeError::SecretAsText));
+        }
         match inner_ty {
             Ty::String(_) => Ok(Ty::Base(BaseTy::I32)),
             Ty::Borrow {
@@ -2568,7 +2774,7 @@ impl TypeChecker {
         // of that binding's own scope).
         if let Some(entry) = self.ctx.end_scope(name, shadowed) {
             if !entry.used {
-                return Err(self.at(s, TypeError::LinearVariableNotConsumed(name.clone())));
+                return Err(self.at(s, TypeError::not_consumed(name, &self.resolve(&entry.ty))));
             }
         }
 
@@ -3098,6 +3304,7 @@ impl TypeChecker {
             // The value of each statement but the last one is discarded.
             if i + 1 < exprs.len() {
                 self.no_promise_discarded(expr.span, mark)?;
+                self.no_secret(expr.span, &result_ty, TypeError::SecretThrownAway);
                 self.lent.truncate(lent_mark);
             }
         }
@@ -3114,6 +3321,12 @@ impl TypeChecker {
         let left_ty = self.check(left)?;
         let right_ty = self.check(right)?;
 
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            let secret = |ty: &Ty| self.resolve(ty).mentions_secret();
+            if secret(&left_ty) || secret(&right_ty) {
+                return Err(self.at(s, TypeError::SecretEquality));
+            }
+        }
         self.unify(s, &left_ty, &right_ty)?;
         let left_ty = self.resolve(&left_ty);
 
@@ -3398,18 +3611,16 @@ impl TypeChecker {
     /// the context where the result is used.
     ///
     /// Linear variables passed as arguments are consumed.
-    fn check_perform(
-        &mut self,
-        _s: Span,
-        _op: &Var,
-        args: &[Expr],
-    ) -> Result<Ty, SpannedTypeError> {
+    fn check_perform(&mut self, s: Span, _op: &Var, args: &[Expr]) -> Result<Ty, SpannedTypeError> {
         // Type check all arguments (consumes linear resources)
         for arg in args {
-            self.check(arg)?;
+            let arg_ty = self.check(arg)?;
+            self.no_secret(arg.span, &arg_ty, TypeError::SecretInEffect);
         }
         // Return type determined by handler — use fresh unification variable
-        Ok(self.fresh_unif())
+        let result = self.fresh_unif();
+        self.no_secret(s, &result, TypeError::SecretInEffect);
+        Ok(result)
     }
 
     /// Type check a handle expression: `handle body with clauses end`.
@@ -3448,6 +3659,7 @@ impl TypeChecker {
             if clause.op.is_empty() {
                 // Return clause: return(x) => body
                 // x has the body's type
+                self.no_secret(body.span, &body_ty, TypeError::SecretInEffect);
                 let scoped = clause.params.first().map(|param| {
                     let shadowed =
                         self.ctx
@@ -3856,6 +4068,10 @@ fn type_check_module_inner(tc: &mut TypeChecker, module: &Module) -> Result<(), 
                         ret_ty,
                     } = item
                     {
+                        extern_secrets(name, params, ret_ty).map_err(|error| SpannedTypeError {
+                            error,
+                            span: Span::dummy(),
+                        })?;
                         let fn_ty = if params.is_empty() {
                             Ty::Fun {
                                 param: Box::new(Ty::Base(BaseTy::Unit)),
@@ -3962,6 +4178,23 @@ fn check_const(
     Ok(())
 }
 
+/// The host can lend a secret from the program, and give one to it. It
+/// never owns one of the program.
+fn extern_secrets(name: &Var, params: &[(Var, Ty)], ret_ty: &Ty) -> Result<(), TypeError> {
+    for (param, ty) in params {
+        let lent = matches!(ty, Ty::Borrow { inner, mutable: false }
+            if matches!(**inner, Ty::Secret(_)));
+        if ty.mentions_secret() && !lent {
+            let (function, param) = (name.clone(), param.clone());
+            return Err(TypeError::SecretToExtern { function, param });
+        }
+    }
+    if ret_ty.mentions_secret() && !matches!(ret_ty, Ty::Secret(_)) {
+        return Err(TypeError::SecretInExternResult(name.clone()));
+    }
+    Ok(())
+}
+
 /// Bind the parameters and check the body of a function, with a promise on
 /// the given places of one parameter.
 fn fn_body(
@@ -3976,6 +4209,7 @@ fn fn_body(
     tc.lent.clear();
     tc.loans_used.clear();
     tc.lambdas.clear();
+    tc.secret_obligations.clear();
 
     // A repeated parameter name would shadow the earlier
     // parameter for the whole body, so a linear earlier
@@ -4010,7 +4244,7 @@ fn fn_body(
         if let Some(entry) = tc.ctx.vars.get(param_name) {
             if entry.demands_consumption() && !entry.used {
                 return Err(SpannedTypeError {
-                    error: TypeError::LinearVariableNotConsumed(param_name.clone()),
+                    error: TypeError::not_consumed(param_name, &tc.resolve(&entry.ty)),
                     span: body.span,
                 });
             }
@@ -4212,6 +4446,16 @@ fn check_fn(
     let saved_ctx = tc.ctx.clone();
     let saved_unif = tc.next_unif;
     let checked = fn_body(tc, params, ret_ty, body, None)?;
+    tc.secrets_kept().map_err(|mut e| {
+        // `mono::ty_name` makes the name of a copy.
+        if name.contains('<') {
+            e.error = TypeError::InCopy {
+                copy: name.clone(),
+                error: Box::new(e.error),
+            };
+        }
+        e
+    })?;
 
     // The body is checked, so the type arguments of each use of a generic
     // function in it are known. Inside a generic function they can name
@@ -4387,6 +4631,7 @@ fn parts_of(ty: &Ty) -> Vec<(Step, &Ty)> {
         | Ty::Region { .. }
         | Ty::Base(_)
         | Ty::String(_)
+        | Ty::Secret(_)
         | Ty::Ref { .. }
         | Ty::Fun { .. }
         | Ty::Effectful { .. }
@@ -4505,7 +4750,7 @@ fn known_places(ty: &Ty, path: &[Step]) -> Vec<Vec<Step>> {
                 out.push(place);
             }
             // The value itself is all there is.
-            (Ty::Base(_) | Ty::String(_), _) => out.push(at.to_vec()),
+            (Ty::Base(_) | Ty::String(_) | Ty::Secret(_), _) => out.push(at.to_vec()),
             (_, [first, rest @ ..]) => {
                 let known = out.len();
                 for (step, ty) in parts_of(ty) {
@@ -4553,7 +4798,7 @@ pub fn may_hold_borrow(ty: &Ty) -> bool {
         Ty::Borrow { .. } | Ty::Fun { .. } | Ty::Effectful { .. } | Ty::Var(_) | Ty::Unif(_) => {
             true
         }
-        Ty::Base(_) | Ty::String(_) => false,
+        Ty::Base(_) | Ty::String(_) | Ty::Secret(_) => false,
         Ty::Ref { inner, .. }
         | Ty::Region { inner, .. }
         | Ty::ForAll { body: inner, .. }
@@ -4573,7 +4818,7 @@ fn has_room(ty: &Ty) -> bool {
     match ty {
         Ty::Fun { .. } | Ty::Effectful { .. } | Ty::Var(_) | Ty::Unif(_) => true,
         Ty::Base(_) | Ty::Borrow { .. } => false,
-        Ty::String(_) => true,
+        Ty::String(_) | Ty::Secret(_) => true,
         Ty::Ref { inner, .. }
         | Ty::Region { inner, .. }
         | Ty::ForAll { body: inner, .. }
@@ -4588,7 +4833,7 @@ fn has_room(ty: &Ty) -> bool {
 fn has_unif(ty: &Ty) -> bool {
     match ty {
         Ty::Unif(_) => true,
-        Ty::Base(_) | Ty::String(_) | Ty::Var(_) => false,
+        Ty::Base(_) | Ty::String(_) | Ty::Secret(_) | Ty::Var(_) => false,
         Ty::Ref { inner, .. }
         | Ty::Region { inner, .. }
         | Ty::Borrow { inner, .. }

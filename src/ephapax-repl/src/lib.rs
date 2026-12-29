@@ -427,6 +427,7 @@ fn format_type(ty: &Ty) -> String {
     match ty {
         Ty::Base(base) => format!("{:?}", base),
         Ty::String(region) => format!("String@{}", region),
+        Ty::Secret(region) => format!("Secret@{}", region),
         Ty::Fun { param, ret } => format!("{} -> {}", format_type(param), format_type(ret)),
         Ty::Prod { left, right } => format!("({}, {})", format_type(left), format_type(right)),
         Ty::Sum { left, right } => format!("{} + {}", format_type(left), format_type(right)),

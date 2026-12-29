@@ -218,7 +218,7 @@ type_expr     = type_ident                  (* named type *)
               | type_expr '->' type_expr    (* function *)
               | '&' type_expr              (* borrow/reference *)
               | type_expr '@' ident        (* region-scoped type *)
-              | 'i32' | 'i64' | 'f32' | 'f64' | 'bool' | 'String' | '()' ;
+              | 'i32' | 'i64' | 'f32' | 'f64' | 'bool' | 'String' | 'Secret' | '()' ;
 ----
 
 '''''
@@ -251,7 +251,7 @@ Three rules govern region exit, and they are *orthogonal* to qualifiers:
 
 The return type of a region block must not reference the region.
 `+Ty::references_region(r)+` recursively checks all type constructors:
-String, Region, Ref, Fun, Prod, Sum, List, Tuple, Borrow.
+String, Secret, Region, Ref, Fun, Prod, Sum, List, Tuple, Borrow.
 
 This rule is *qualifier-independent*: it applies identically to affine
 and linear bindings. One implementation, both modes.
@@ -295,6 +295,27 @@ implemented once for both modes.
 
 `+&x+` borrows `+x+` without consuming it. The borrow’s lifetime is
 bounded by `+x+`’s region. Borrows are always read-only.
+
+=== 3.6 Secrets
+
+`+Secret@r+` is the type of a key, a password or a token: bytes that the
+program must erase. The compiler checks these rules, and cannot make code
+for a secret yet, so no program with one runs.
+
+* A secret comes only from an `+extern+` function, as its whole result.
+* A program can compare two secrets, `+Secret.eq(&a, &b)+`, and lend one,
+`+&k+`. It cannot use one as a `+String+`, or a `+String+` as one.
+* A secret, and each value that holds one, needs `+let!+`. Every path must
+erase it (`+Secret.erase(k)+` or `+drop(k)+`) or hand it on.
+* An `+extern+` function can only borrow a secret, and none goes through an
+effect or `+main+`.
+
+[source,ephapax]
+----
+let! k = load_key() in
+let n = sign(&k) in
+(Secret.erase(k); n)
+----
 
 '''''
 

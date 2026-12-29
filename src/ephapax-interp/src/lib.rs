@@ -637,6 +637,9 @@ fn lower(expr: &Expr) -> Arc<Node> {
         },
         ExprKind::StringConcat { left, right } => binary(Binary::Concat, left, right),
         ExprKind::StringLen(inner) => unary(Unary::StringLen, inner),
+        ExprKind::SecretEq { .. } | ExprKind::SecretErase(_) => {
+            Node::Unimplemented("`Secret` not yet implemented in interpreter")
+        }
         ExprKind::Let {
             name, value, body, ..
         }

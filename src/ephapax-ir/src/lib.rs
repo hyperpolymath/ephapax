@@ -443,6 +443,15 @@ pub fn expr_to_sexpr(expr: &Expr) -> SExpr {
         ExprKind::StringLen(inner) => {
             SExpr::List(vec![SExpr::Atom("string-len".into()), expr_to_sexpr(inner)])
         }
+        ExprKind::SecretEq { left, right } => SExpr::List(vec![
+            SExpr::Atom("secret-eq".into()),
+            expr_to_sexpr(left),
+            expr_to_sexpr(right),
+        ]),
+        ExprKind::SecretErase(inner) => SExpr::List(vec![
+            SExpr::Atom("secret-erase".into()),
+            expr_to_sexpr(inner),
+        ]),
         ExprKind::Let {
             name, value, body, ..
         } => SExpr::List(vec![
@@ -693,6 +702,11 @@ pub fn decode_expr(expr: &SExpr) -> Result<Expr, SExprError> {
             right: Box::new(decode_expr(&list[2])?),
         },
         "string-len" => ExprKind::StringLen(Box::new(decode_expr(&list[1])?)),
+        "secret-eq" => ExprKind::SecretEq {
+            left: Box::new(decode_expr(&list[1])?),
+            right: Box::new(decode_expr(&list[2])?),
+        },
+        "secret-erase" => ExprKind::SecretErase(Box::new(decode_expr(&list[1])?)),
         "let" => ExprKind::Let {
             name: SmolStr::new(atom_string(&list[1])?),
             ty: None,
@@ -873,6 +887,10 @@ fn ty_to_sexpr(ty: &Ty) -> SExpr {
             SExpr::Atom("string".into()),
             SExpr::Atom(escape_atom(r)),
         ]),
+        Ty::Secret(r) => SExpr::List(vec![
+            SExpr::Atom("secret".into()),
+            SExpr::Atom(escape_atom(r)),
+        ]),
         Ty::Ref { linearity, inner } => SExpr::List(vec![
             SExpr::Atom("ref".into()),
             SExpr::Atom(match linearity {
@@ -956,6 +974,7 @@ fn decode_ty(expr: &SExpr) -> Result<Ty, SExprError> {
     match tag.as_str() {
         "base" => Ok(Ty::Base(atom_to_base(&list[1])?)),
         "string" => Ok(Ty::String(SmolStr::new(atom_string(&list[1])?))),
+        "secret" => Ok(Ty::Secret(SmolStr::new(atom_string(&list[1])?))),
         "ref" => {
             let lin = atom_string(&list[1])?;
             let linearity = match lin.as_str() {

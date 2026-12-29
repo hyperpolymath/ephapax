@@ -194,6 +194,7 @@ fn ty_name(ty: &Ty) -> String {
     match ty {
         Ty::Base(base) => format!("{base:?}"),
         Ty::String(region) => format!("String@{region}"),
+        Ty::Secret(region) => format!("Secret@{region}"),
         Ty::Var(name) => name.to_string(),
         Ty::Prod { left, right } => format!("({} * {})", ty_name(left), ty_name(right)),
         Ty::Sum { left, right } => format!("({} + {})", ty_name(left), ty_name(right)),

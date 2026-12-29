@@ -31,12 +31,8 @@ use crate::{EphapaxParser, Rule};
 /// This is the primary entry point for the new two-layer pipeline:
 /// `parse_surface_module` → `desugar` → core module → type check → codegen.
 pub fn parse_surface_module(source: &str, name: &str) -> Result<SurfaceModule, Vec<ParseError>> {
-    let pairs = EphapaxParser::parse(Rule::module, source).map_err(|e| {
-        vec![ParseError::Syntax {
-            message: e.to_string(),
-            span: Span::dummy(),
-        }]
-    })?;
+    let pairs = EphapaxParser::parse(Rule::module, source)
+        .map_err(|e| vec![ParseError::from_pest(&e, source)])?;
     crate::refuse_unimplemented(pairs.clone())?;
 
     let pair = pairs
@@ -74,12 +70,8 @@ pub fn parse_surface_module(source: &str, name: &str) -> Result<SurfaceModule, V
 
 /// Parse a single expression into surface AST.
 pub fn parse_surface_expr(source: &str) -> Result<SurfaceExpr, Vec<ParseError>> {
-    let pairs = EphapaxParser::parse(Rule::expression_only, source).map_err(|e| {
-        vec![ParseError::Syntax {
-            message: e.to_string(),
-            span: Span::dummy(),
-        }]
-    })?;
+    let pairs = EphapaxParser::parse(Rule::expression_only, source)
+        .map_err(|e| vec![ParseError::from_pest(&e, source)])?;
     crate::refuse_unimplemented(pairs.clone())?;
 
     let pair = pairs
@@ -1534,6 +1526,8 @@ fn parse_atom_expr(pair: pest::iterators::Pair<Rule>) -> Result<SurfaceExpr, Par
             }
         }
 
+        Rule::secret_method => parse_secret_method(inner, span),
+
         Rule::inl_expr => {
             let mut parts = inner.into_inner();
             let ty = parse_type(
@@ -1887,6 +1881,34 @@ fn parse_sum_ty(pair: pest::iterators::Pair<Rule>) -> Result<SurfaceTy, ParseErr
     Ok(left)
 }
 
+/// `Secret.eq(&a, &b)` or `Secret.erase(a)`
+fn parse_secret_method(
+    pair: pest::iterators::Pair<Rule>,
+    span: Span,
+) -> Result<SurfaceExpr, ParseError> {
+    let mut method = SmolStr::default();
+    let mut args = Vec::new();
+    for item in pair.into_inner() {
+        match item.as_rule() {
+            Rule::identifier => method = parse_identifier(item),
+            Rule::expr_list => {
+                for arg in item.into_inner() {
+                    args.push(parse_expression(arg)?);
+                }
+            }
+            _ => {}
+        }
+    }
+    let count = args.len();
+    let mut args = args.into_iter().map(Box::new);
+    let kind = match (method.as_str(), count, args.next(), args.next()) {
+        ("eq", 2, Some(left), Some(right)) => SurfaceExprKind::SecretEq { left, right },
+        ("erase", 1, Some(inner), None) => SurfaceExprKind::SecretErase(inner),
+        _ => return Err(ParseError::secret_method(&method, count, span)),
+    };
+    Ok(SurfaceExpr::new(kind, span))
+}
+
 fn parse_type_atom(pair: pest::iterators::Pair<Rule>) -> Result<SurfaceTy, ParseError> {
     let inner = pair
         .into_inner()
@@ -1902,6 +1924,13 @@ fn parse_type_atom(pair: pest::iterators::Pair<Rule>) -> Result<SurfaceTy, Parse
                 .map(|p| parse_identifier(p))
                 .unwrap_or_else(|| SmolStr::new("_"));
             Ok(SurfaceTy::String(region))
+        }
+        Rule::secret_ty => {
+            let region = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::identifier)
+                .map_or_else(|| SmolStr::new("_"), parse_identifier);
+            Ok(SurfaceTy::Secret(region))
         }
         Rule::borrow_ty => {
             let mut children = inner.into_inner();

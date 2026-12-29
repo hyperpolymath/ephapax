@@ -50,6 +50,10 @@ fn regions(): I32 =
     copy(n)
   }
 
+fn secrets(a: &Secret@r, b: Secret): Bool =
+  let! same = Secret.eq(a, &b) in
+  (Secret.erase(b); same)
+
 fn sums(n: I32): I32 + Bool =
   if n > 0 then inl[Bool](n) else inr[I32](false)
 

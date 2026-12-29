@@ -220,7 +220,7 @@ data_variant = { constructor_name ~ ("(" ~ ty_list? ~ ")")? }
 ty_list = { ty ~ ("," ~ ty)* }
 
 // Constructor names start with uppercase
-constructor_name = @{ ASCII_ALPHA_UPPER ~ (ASCII_ALPHANUMERIC | "_")* }
+constructor_name = @{ !secret_word ~ ASCII_ALPHA_UPPER ~ (ASCII_ALPHANUMERIC | "_")* }
 
 sum_type_def = { "|"? ~ sum_variant ~ ("|" ~ sum_variant)* }
 sum_variant = { identifier ~ ("(" ~ ty ~ ")")? }
@@ -239,6 +239,7 @@ sum_ty = { type_atom ~ (("+" | unimplemented_prod_ty) ~ type_atom)* }
 type_atom = {
     base_ty
     | string_ty
+    | secret_ty
     | borrow_ty
     | list_ty
     | product_ty
@@ -263,6 +264,11 @@ base_ty = { unit_ty | "Bool" | "I32" | "I64" | "F32" | "F64" }
 unit_ty = { "()" }
 
 string_ty = { "String" ~ ("@" ~ identifier)? }
+
+secret_ty = { secret_word ~ ("@" ~ identifier)? }
+
+// Not the start of a longer name, such as `Secretary`.
+secret_word = @{ "Secret" ~ !(ASCII_ALPHANUMERIC | "_") }
 
 borrow_ty = { "&" ~ mut_marker? ~ type_atom }
 
@@ -488,6 +494,7 @@ atom_expr = {
     | perform_expr
     | ffi_expr
     | string_method
+    | secret_method
     | inl_expr
     | inr_expr
     | borrow_expr
@@ -532,6 +539,9 @@ record_field_assign = {
 string_method = {
     "String" ~ "." ~ identifier ~ ("@" ~ identifier)? ~ "(" ~ expr_list? ~ ")"
 }
+
+// Secret.eq(&a, &b) and Secret.erase(a)
+secret_method = { secret_word ~ "." ~ identifier ~ "(" ~ expr_list? ~ ")" }
 
 expr_list = { expression ~ ("," ~ expression)* }
 
@@ -593,7 +603,7 @@ keyword_boundary = {
     | "extern"
     | "true" | "false" | "pub" | "import" | "module" | "linear" | "mut"
     | "perform" | "handle" | "with" | "return" | "resume" | "once" | "multi"
-    | "Bool" | "I32" | "I64" | "F32" | "F64" | "String"
+    | "Bool" | "I32" | "I64" | "F32" | "F64" | "String" | "Secret"
     ) ~ !(ASCII_ALPHANUMERIC | "_")
 }
 
@@ -604,7 +614,7 @@ keyword = {
     | "extern"
     | "true" | "false" | "pub" | "import" | "module" | "linear" | "mut"
     | "perform" | "handle" | "with" | "return" | "resume" | "once" | "multi"
-    | "Bool" | "I32" | "I64" | "F32" | "F64" | "String"
+    | "Bool" | "I32" | "I64" | "F32" | "F64" | "String" | "Secret"
 }
 
 WHITESPACE = _{ " " | "\t" | "\n" | "\r" }

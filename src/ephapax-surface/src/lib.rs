@@ -62,6 +62,9 @@ pub enum SurfaceTy {
     /// String allocated in a region — same as core
     String(RegionName),
 
+    /// A key, password or token in a region — same as core
+    Secret(RegionName),
+
     /// Reference with linearity — same as core
     Ref {
         linearity: Linearity,
@@ -270,6 +273,15 @@ pub enum SurfaceExprKind {
         right: Box<SurfaceExpr>,
     },
     StringLen(Box<SurfaceExpr>),
+
+    /// `Secret.eq(&a, &b)`
+    SecretEq {
+        left: Box<SurfaceExpr>,
+        right: Box<SurfaceExpr>,
+    },
+
+    /// `Secret.erase(a)`
+    SecretErase(Box<SurfaceExpr>),
 
     Let {
         name: Var,

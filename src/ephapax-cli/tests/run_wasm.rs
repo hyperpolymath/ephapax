@@ -389,18 +389,18 @@ fn a_module_names_a_data_type_only_through_a_pub_import() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let write =
         |name: &str, text: &str| std::fs::write(tmp.path().join(name), text).expect("write module");
-    // `Inner` and `Secret` are private. `Outer` is public and has a
+    // `Inner` and `Private` are private. `Outer` is public and has a
     // private type in its field.
     write(
         "lib.eph",
         "module lib\n\ndata Inner = I(I32)\n\npub data Outer = O(Inner)\n\n\
-         pub data Box = MkBox(I32)\n\ndata Secret = Hidden(I32)\n\n\
+         pub data Box = MkBox(I32)\n\ndata Private = Hidden(I32)\n\n\
          type Count = I32\n\npub data Tally = T(Count)\n\n\
          pub fn total(t: Tally): I32 = match t of | T(n) => n end\n\n\
          pub fn mk(n: I32): Outer = O(I(n))\n\n\
          pub fn get(o: Outer): I32 = match o of | O(i) => match i of | I(n) => n end end\n\n\
          pub fn unbox(b: Box): I32 = match b of | MkBox(v) => v end\n\n\
-         pub fn secret(n: I32): Secret = Hidden(n)\n",
+         pub fn secret(n: I32): Private = Hidden(n)\n",
     );
     write(
         "deep.eph",
@@ -475,9 +475,9 @@ fn a_module_names_a_data_type_only_through_a_pub_import() {
             "unknown constructor `Hidden`",
         ),
         (
-            "import lib\n\nfn keep(s: Secret): Secret = s\n",
+            "import lib\n\nfn keep(s: Private): Private = s\n",
             "0",
-            "unknown type `Secret`",
+            "unknown type `Private`",
         ),
         // The import list does not name the type.
         (
@@ -1214,6 +1214,41 @@ fn an_arm_binder_does_not_replace_an_outer_variable() {
                 want,
                 "{payload} under {args:?}"
             );
+        }
+    }
+}
+
+/// A `match` whose first arm takes each value and binds nothing used to
+/// leave out the scrutinee: it was not checked, and it did not run. A
+/// literal in the only arm was not compared.
+#[test]
+fn a_match_with_only_a_wildcard_runs_its_scrutinee() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let write = |main: &str| {
+        let text = format!("fn unit(): () = ()\nfn div(n: I32): I32 = 1 / n\n{main}");
+        std::fs::write(tmp.path().join("m.eph"), text).expect("write program");
+    };
+    for (body, want) in [
+        ("match div(1) of | _ => 5 end", Some("5")),
+        ("match unit() of | () => 6 end", Some("6")),
+        ("let n = 7 in match n of | _ => n end", Some("7")),
+        ("match div(1) of | _ => 8 | 1 => 9 end", Some("8")),
+        ("match div(0) of | _ => 5 end", None),
+        ("match (div(0), 1) of | _ => 5 end", None),
+        ("match div(0) of | _ => 5 | _ => 6 end", None),
+        ("match missing(1) of | _ => 5 end", None),
+        ("match div(1) of | () => 5 end", None),
+        // One arm that does not take each value.
+        ("match div(1) of | 7 => 5 end", None),
+        ("match (div(1), 2) of | (7, n) => n end", None),
+        ("match (div(1), unit()) of | (n, ()) => n end", Some("1")),
+    ] {
+        write(&format!("fn main(): I32 = {body}"));
+        for args in [&["run", "m.eph"][..], &["run", "--interp", "m.eph"]] {
+            match want {
+                Some(want) => assert_eq!(stdout_of(tmp.path(), args), want, "{body}"),
+                None => assert!(!ephapax(tmp.path(), args).status.success(), "{body}"),
+            }
         }
     }
 }

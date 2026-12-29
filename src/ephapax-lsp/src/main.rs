@@ -700,6 +700,7 @@ fn format_ty(ty: &Ty) -> String {
         Ty::Sum { left, right } => format!("{} + {}", format_ty(left), format_ty(right)),
         Ty::Ref { inner, .. } => format!("Ref({})", format_ty(inner)),
         Ty::String(region) => format!("String@{}", region),
+        Ty::Secret(region) => format!("Secret@{}", region),
         Ty::Region { name, inner } => format!("Region({}, {})", name, format_ty(inner)),
         Ty::Borrow { inner, mutable } => format!(
             "&{}{}",
@@ -891,7 +892,9 @@ fn find_let_binding_span(expr: &Expr, target: &str) -> Option<Span> {
         } => find_let_binding_span(scrutinee, target)
             .or_else(|| find_let_binding_span(left_body, target))
             .or_else(|| find_let_binding_span(right_body, target)),
-        ExprKind::Pair { left, right } | ExprKind::StringConcat { left, right } => {
+        ExprKind::Pair { left, right }
+        | ExprKind::StringConcat { left, right }
+        | ExprKind::SecretEq { left, right } => {
             find_let_binding_span(left, target).or_else(|| find_let_binding_span(right, target))
         }
         ExprKind::BinOp { left, right, .. } => {
@@ -908,7 +911,8 @@ fn find_let_binding_span(expr: &Expr, target: &str) -> Option<Span> {
         | ExprKind::Borrow { inner, .. }
         | ExprKind::Deref(inner)
         | ExprKind::UnaryOp { operand: inner, .. }
-        | ExprKind::StringLen(inner) => find_let_binding_span(inner, target),
+        | ExprKind::StringLen(inner)
+        | ExprKind::SecretErase(inner) => find_let_binding_span(inner, target),
         ExprKind::Region { body, .. } => find_let_binding_span(body, target),
         ExprKind::Block(exprs) | ExprKind::ListLit(exprs) | ExprKind::TupleLit(exprs) => {
             exprs.iter().find_map(|e| find_let_binding_span(e, target))

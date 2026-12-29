@@ -182,6 +182,8 @@ fn rename_expr(expr: &mut Expr, scope: &Renames) {
         | ExprKind::StringNew { .. }
         | ExprKind::StringConcat { .. }
         | ExprKind::StringLen(_)
+        | ExprKind::SecretEq { .. }
+        | ExprKind::SecretErase(_)
         | ExprKind::App { .. }
         | ExprKind::Pair { .. }
         | ExprKind::Fst(_)

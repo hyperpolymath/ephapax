@@ -278,11 +278,11 @@ impl AffineChecker {
             }
 
             ExprKind::StringNew { .. } => {}
-            ExprKind::StringConcat { left, right } => {
+            ExprKind::StringConcat { left, right } | ExprKind::SecretEq { left, right } => {
                 self.walk_expr(left);
                 self.walk_expr(right);
             }
-            ExprKind::StringLen(inner) => {
+            ExprKind::StringLen(inner) | ExprKind::SecretErase(inner) => {
                 self.walk_expr(inner);
             }
 

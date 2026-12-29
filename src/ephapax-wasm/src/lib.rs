@@ -211,7 +211,7 @@ pub const UNSUPPORTED_PREFIX: &str = "unsupported in codegen";
 
 /// Step 1 of docs/specs/SECRET-TYPE-PROPOSAL.adoc has the rules of the type
 /// `Secret` and no code for it, so no program with one can run.
-pub const NO_SECRET_YET: &str = "the compiler checks the rules of `Secret`, but it cannot make code for a secret yet, so this program cannot run";
+pub const NOT_RUNNABLE_YET: &str = "the compiler checks the rules of `Secret`, but it cannot make code for a secret yet, so this program cannot run";
 
 /// Message prefix of the [`CodegenError`] for a program the type checker
 /// rejects. Codegen reads the checker's type table (v2 plan rung E5), so
@@ -255,10 +255,10 @@ fn first_unsupported_in(
     let secret = |ty: &Ty| ty.mentions_secret();
     let here = match &expr.kind {
         ExprKind::SecretEq { .. } | ExprKind::SecretErase(_) => {
-            Some(unsupported(NO_SECRET_YET, expr.span))
+            Some(unsupported(NOT_RUNNABLE_YET, expr.span))
         }
         _ if types.and_then(|t| t.get(&expr.id)).is_some_and(secret) => {
-            Some(unsupported(NO_SECRET_YET, expr.span))
+            Some(unsupported(NOT_RUNNABLE_YET, expr.span))
         }
         ExprKind::Perform { op, .. } => Some(unsupported(
             &format!("effect operation `perform {op}` has no wasm lowering"),
@@ -425,7 +425,7 @@ fn validate_supported_in(
         // A signature can have a secret that no expression shows.
         if signature_types(decl).any(Ty::mentions_secret) {
             return Err(CodegenError(format!(
-                "{UNSUPPORTED_PREFIX}: {NO_SECRET_YET}"
+                "{UNSUPPORTED_PREFIX}: {NOT_RUNNABLE_YET}"
             )));
         }
         let (name, expr, kind) = match decl {

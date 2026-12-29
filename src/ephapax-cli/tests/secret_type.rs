@@ -4,7 +4,7 @@
 //! The rules of the type `Secret` (docs/specs/SECRET-TYPE-PROPOSAL.adoc,
 //! step 1), through `ephapax check`, so with the text that a programmer
 //! sees. No program with a secret can run yet: one that follows the rules
-//! gets the error [`ephapax_wasm::NO_SECRET_YET`] and no other.
+//! gets the error [`ephapax_wasm::NOT_RUNNABLE_YET`] and no other.
 
 use std::path::Path;
 use std::process::Command;
@@ -63,7 +63,7 @@ fn body_says<B: AsRef<str>>(cases: impl IntoIterator<Item = (B, &'static str)>) 
     check_says(cases.into_iter().map(|(b, want)| (main(b.as_ref()), want)));
 }
 
-const FOLLOWS_THE_RULES: &str = ephapax_wasm::NO_SECRET_YET;
+const FOLLOWS_THE_RULES: &str = ephapax_wasm::NOT_RUNNABLE_YET;
 
 #[test]
 fn a_program_that_erases_or_hands_on_each_secret_follows_the_rules() {

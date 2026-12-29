@@ -309,17 +309,6 @@ pub fn check_program_with(program: &Program, features: Features) -> Result<(), D
         } if name == "main" && !type_params.is_empty() => Some(body.span),
         _ => None,
     });
-    if let Some(span) = generic_main {
-        return Err(DriverError::Type {
-            module: root.core.name.to_string(),
-            path: root.file_path.clone(),
-            source_text: root.source.clone(),
-            error: Box::new(SpannedTypeError {
-                error: TypeError::GenericMain,
-                span,
-            }),
-        });
-    }
     // The caller of `main` is the host, which would own the secret.
     let secret_main = root.core.decls.iter().find_map(|decl| match decl {
         Decl::Fn {
@@ -334,15 +323,15 @@ pub fn check_program_with(program: &Program, features: Features) -> Result<(), D
         }
         _ => None,
     });
-    if let Some(span) = secret_main {
+    let main_error = generic_main
+        .map(|span| (TypeError::GenericMain, span))
+        .or(secret_main.map(|span| (TypeError::SecretInMain, span)));
+    if let Some((error, span)) = main_error {
         return Err(DriverError::Type {
             module: root.core.name.to_string(),
             path: root.file_path.clone(),
             source_text: root.source.clone(),
-            error: Box::new(SpannedTypeError {
-                error: TypeError::SecretInMain,
-                span,
-            }),
+            error: Box::new(SpannedTypeError { error, span }),
         });
     }
     // A program is one wasm module, and codegen finds a callee by its

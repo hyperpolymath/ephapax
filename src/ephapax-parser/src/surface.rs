@@ -20,6 +20,7 @@ use pest::Parser;
 use smol_str::SmolStr;
 
 use crate::error::ParseError;
+use crate::SecretCall;
 use crate::{EphapaxParser, Rule};
 
 // =========================================================================
@@ -1526,7 +1527,13 @@ fn parse_atom_expr(pair: pest::iterators::Pair<Rule>) -> Result<SurfaceExpr, Par
             }
         }
 
-        Rule::secret_method => parse_secret_method(inner, span),
+        Rule::secret_method => {
+            let kind = match crate::secret_call(inner, parse_expression)? {
+                SecretCall::Eq(left, right) => SurfaceExprKind::SecretEq { left, right },
+                SecretCall::Erase(inner) => SurfaceExprKind::SecretErase(inner),
+            };
+            Ok(SurfaceExpr::new(kind, span))
+        }
 
         Rule::inl_expr => {
             let mut parts = inner.into_inner();
@@ -1879,34 +1886,6 @@ fn parse_sum_ty(pair: pest::iterators::Pair<Rule>) -> Result<SurfaceTy, ParseErr
     }
 
     Ok(left)
-}
-
-/// `Secret.eq(&a, &b)` or `Secret.erase(a)`
-fn parse_secret_method(
-    pair: pest::iterators::Pair<Rule>,
-    span: Span,
-) -> Result<SurfaceExpr, ParseError> {
-    let mut method = SmolStr::default();
-    let mut args = Vec::new();
-    for item in pair.into_inner() {
-        match item.as_rule() {
-            Rule::identifier => method = parse_identifier(item),
-            Rule::expr_list => {
-                for arg in item.into_inner() {
-                    args.push(parse_expression(arg)?);
-                }
-            }
-            _ => {}
-        }
-    }
-    let count = args.len();
-    let mut args = args.into_iter().map(Box::new);
-    let kind = match (method.as_str(), count, args.next(), args.next()) {
-        ("eq", 2, Some(left), Some(right)) => SurfaceExprKind::SecretEq { left, right },
-        ("erase", 1, Some(inner), None) => SurfaceExprKind::SecretErase(inner),
-        _ => return Err(ParseError::secret_method(&method, count, span)),
-    };
-    Ok(SurfaceExpr::new(kind, span))
 }
 
 fn parse_type_atom(pair: pest::iterators::Pair<Rule>) -> Result<SurfaceTy, ParseError> {

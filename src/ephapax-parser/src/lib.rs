@@ -1864,7 +1864,13 @@ fn parse_atom_expr(pair: pest::iterators::Pair<Rule>) -> Result<Expr, ParseError
             Ok(Expr::new(ExprKind::FFI { symbol, args }, span))
         }
         Rule::string_method => parse_string_method(inner),
-        Rule::secret_method => parse_secret_method(inner),
+        Rule::secret_method => {
+            let kind = match secret_call(inner, parse_expression)? {
+                SecretCall::Eq(left, right) => ExprKind::SecretEq { left, right },
+                SecretCall::Erase(inner) => ExprKind::SecretErase(inner),
+            };
+            Ok(Expr::new(kind, span))
+        }
         Rule::inl_expr => {
             let mut parts = inner.into_inner();
             let ty = parse_type(
@@ -2023,8 +2029,19 @@ fn parse_atom_expr(pair: pest::iterators::Pair<Rule>) -> Result<Expr, ParseError
     }
 }
 
-/// `Secret.eq(&a, &b)` or `Secret.erase(a)`
-fn parse_secret_method(pair: pest::iterators::Pair<Rule>) -> Result<Expr, ParseError> {
+/// `Secret.<method>(...)`, for the two parsers.
+enum SecretCall<E> {
+    /// `Secret.eq(&a, &b)`
+    Eq(Box<E>, Box<E>),
+    /// `Secret.erase(a)`
+    Erase(Box<E>),
+}
+
+/// The operation of a `secret_method`, with `parse` for its arguments.
+fn secret_call<E>(
+    pair: pest::iterators::Pair<Rule>,
+    parse: fn(pest::iterators::Pair<Rule>) -> Result<E, ParseError>,
+) -> Result<SecretCall<E>, ParseError> {
     let span = span_from_pair(&pair);
     let mut method = SmolStr::default();
     let mut args = Vec::new();
@@ -2033,20 +2050,19 @@ fn parse_secret_method(pair: pest::iterators::Pair<Rule>) -> Result<Expr, ParseE
             Rule::identifier => method = parse_identifier(item),
             Rule::expr_list => {
                 for arg in item.into_inner() {
-                    args.push(parse_expression(arg)?);
+                    args.push(Box::new(parse(arg)?));
                 }
             }
             _ => {}
         }
     }
     let count = args.len();
-    let mut args = args.into_iter().map(Box::new);
-    let kind = match (method.as_str(), count, args.next(), args.next()) {
-        ("eq", 2, Some(left), Some(right)) => ExprKind::SecretEq { left, right },
-        ("erase", 1, Some(inner), None) => ExprKind::SecretErase(inner),
-        _ => return Err(ParseError::secret_method(&method, count, span)),
-    };
-    Ok(Expr::new(kind, span))
+    let mut args = args.into_iter();
+    match (method.as_str(), count, args.next(), args.next()) {
+        ("eq", 2, Some(left), Some(right)) => Ok(SecretCall::Eq(left, right)),
+        ("erase", 1, Some(inner), None) => Ok(SecretCall::Erase(inner)),
+        _ => Err(ParseError::secret_method(&method, count, span)),
+    }
 }
 
 fn parse_string_method(pair: pest::iterators::Pair<Rule>) -> Result<Expr, ParseError> {

@@ -19,7 +19,7 @@ use ephapax_syntax::{
 };
 use smol_str::SmolStr;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -165,7 +165,7 @@ pub struct SecretBytes(Mutex<Zeroizing<Vec<u8>>>);
 impl SecretBytes {
     fn bytes(&self) -> std::sync::MutexGuard<'_, Zeroizing<Vec<u8>>> {
         // Another thread that panicked leaves the bytes as they were.
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Overwrite the bytes with zeros. Then there are none.
@@ -185,7 +185,14 @@ impl SecretBytes {
         if std::ptr::eq(self, other) {
             return true;
         }
-        let (a, b) = (self.bytes(), other.bytes());
+        // All threads lock two secrets in the order of their addresses, so
+        // none waits for one that waits for it.
+        let (first, second) = if std::ptr::from_ref(self) < std::ptr::from_ref(other) {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let (a, b) = (first.bytes(), second.bytes());
         a.len() == b.len() && a.iter().zip(b.iter()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
     }
 }
@@ -1844,6 +1851,24 @@ mod tests {
 
     fn dummy_expr(kind: ExprKind) -> Expr {
         Expr::new(kind, Span::dummy())
+    }
+
+    /// Two threads compare the same secrets, each in the other order.
+    #[test]
+    fn a_comparison_of_secrets_does_not_wait_for_another() {
+        let secret = || Arc::new(SecretBytes(Mutex::new(vec![7; 32].into())));
+        let (a, b) = (secret(), secret());
+        let (done, ended) = std::sync::mpsc::channel();
+        for (a, b) in [(a.clone(), b.clone()), (b, a)] {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                done.send((0..100_000).all(|_| a.same(&b))).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            let same = ended.recv_timeout(std::time::Duration::from_secs(30));
+            assert_eq!(same, Ok(true));
+        }
     }
 
     #[test]

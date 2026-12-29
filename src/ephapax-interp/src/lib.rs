@@ -19,9 +19,9 @@ use ephapax_syntax::{
 };
 use smol_str::SmolStr;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Runtime info for a single constructor: (position, total, arity).
 ///
@@ -98,6 +98,9 @@ pub enum RuntimeError {
     #[error("String `{0}` escaped its region")]
     StringEscaped(String),
 
+    #[error("A secret escaped its region")]
+    SecretEscaped,
+
     #[error("Linear value used after consumption")]
     LinearValueConsumed,
 
@@ -136,7 +139,10 @@ pub enum Value {
     I64(i64),
     F32(f32),
     F64(f64),
-    String { data: String, region: RegionName },
+    String {
+        data: String,
+        region: RegionName,
+    },
     Pair(Arc<Value>, Arc<Value>),
     Tuple(Arc<[Value]>),
     List(Arc<[Value]>),
@@ -144,7 +150,61 @@ pub enum Value {
     Right(Arc<Value>),
     Closure(Arc<Closure>),
     Borrow(Arc<Value>),
+    /// A secret. Its copies share the bytes, so `Secret.erase` of one
+    /// erases them all.
+    Secret {
+        bytes: Arc<SecretBytes>,
+        region: RegionName,
+    },
 }
+
+/// The bytes of a secret. No printed form shows them. They are erased by
+/// [`SecretBytes::erase`], or by [`Zeroizing`] when nothing has them any more.
+pub struct SecretBytes(Mutex<Zeroizing<Vec<u8>>>);
+
+impl SecretBytes {
+    fn bytes(&self) -> std::sync::MutexGuard<'_, Zeroizing<Vec<u8>>> {
+        // Another thread that panicked leaves the bytes as they were.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Overwrite the bytes with zeros. Then there are none.
+    pub fn erase(&self) {
+        self.bytes().zeroize();
+    }
+
+    /// If there is nothing left to erase.
+    pub fn is_empty(&self) -> bool {
+        self.bytes().is_empty()
+    }
+
+    /// The lengths are not secret. If they are the same, this reads each
+    /// byte: see `gen_secret_eq` in ephapax-wasm.
+    fn same(&self, other: &SecretBytes) -> bool {
+        // One mutex cannot be locked twice.
+        if std::ptr::eq(self, other) {
+            return true;
+        }
+        // All threads lock two secrets in the order of their addresses, so
+        // none waits for one that waits for it.
+        let (first, second) = if std::ptr::from_ref(self) < std::ptr::from_ref(other) {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let (a, b) = (first.bytes(), second.bytes());
+        a.len() == b.len() && a.iter().zip(b.iter()).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+    }
+}
+
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(HIDDEN)
+    }
+}
+
+/// What a secret prints as.
+const HIDDEN: &str = "<secret>";
 
 /// A function value: its parameter, its body, and the environment of
 /// the place that made it.
@@ -186,6 +246,48 @@ impl Value {
         Value::Borrow(Arc::new(value))
     }
 
+    /// The secret with these bytes. Only a host can make one.
+    pub fn secret(bytes: Vec<u8>, region: RegionName) -> Value {
+        Value::Secret {
+            bytes: Arc::new(SecretBytes(Mutex::new(bytes.into()))),
+            region,
+        }
+    }
+
+    /// The bytes of the secret that this value is a borrow of.
+    fn lent_secret(&self) -> Option<&SecretBytes> {
+        match self {
+            Value::Borrow(inner) => match &**inner {
+                Value::Secret { bytes, .. } => Some(bytes),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Erase each secret that this value owns.
+    fn erase_secrets(&self) {
+        let mut work = vec![self];
+        while let Some(value) = work.pop() {
+            if let Value::Secret { bytes, .. } = value {
+                bytes.erase();
+            }
+            value.owned_parts(&mut work);
+        }
+    }
+
+    /// Put each part that this value owns into `out`.
+    fn owned_parts<'a>(&'a self, out: &mut Vec<&'a Value>) {
+        match self {
+            Value::Pair(l, r) => out.extend([&**l, &**r]),
+            Value::Tuple(elements) | Value::List(elements) => out.extend(elements.iter()),
+            Value::Left(v) | Value::Right(v) => out.push(v),
+            // A borrow does not own its value, and the checker refuses a
+            // closure that uses up what it captures.
+            _ => {}
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Unit => "Unit",
@@ -202,6 +304,7 @@ impl Value {
             Value::Right(_) => "Right",
             Value::Closure(_) => "Function",
             Value::Borrow(_) => "Borrow",
+            Value::Secret { .. } => "Secret",
         }
     }
 
@@ -209,22 +312,12 @@ impl Value {
     pub fn is_linear(&self) -> bool {
         let mut work = vec![self];
         while let Some(value) = work.pop() {
-            match value {
-                // Strings are linear resources
-                Value::String { .. } => return true,
-                // Pairs are linear if either component is linear
-                Value::Pair(l, r) => work.extend([&**l, &**r]),
-                // Tuples and lists are linear if any element is linear
-                Value::Tuple(elements) | Value::List(elements) => work.extend(elements.iter()),
-                // Sum types are linear if either variant type is linear
-                Value::Left(v) | Value::Right(v) => work.push(v),
-                // Closures that capture linear values are linear
-                // (Conservative: treat all closures as potentially linear)
-                // Could be refined with capture analysis.
-                // Borrows are second-class (not linear in the sense of consumption).
-                // Base types are unrestricted.
-                _ => {}
+            // Strings and secrets are linear resources, and so is a value
+            // with one inside. A closure or a borrow is not.
+            if matches!(value, Value::String { .. } | Value::Secret { .. }) {
+                return true;
             }
+            value.owned_parts(&mut work);
         }
         false
     }
@@ -254,6 +347,7 @@ impl Value {
             Value::F32(_) => Ty::Base(BaseTy::F32),
             Value::F64(_) => Ty::Base(BaseTy::F64),
             Value::String { region, .. } => Ty::String(region.clone()),
+            Value::Secret { region, .. } => Ty::Secret(region.clone()),
             Value::Pair(l, r) => Ty::Prod {
                 left: part(l),
                 right: part(r),
@@ -292,6 +386,7 @@ impl Value {
                     | Value::F32(_)
                     | Value::F64(_)
                     | Value::String { .. }
+                    | Value::Secret { .. }
             ) {
                 out.push(std::mem::replace(part, Value::Unit));
             }
@@ -374,6 +469,7 @@ impl std::fmt::Display for Value {
                 Value::F32(n) => write!(f, "{}f32", n)?,
                 Value::F64(n) => write!(f, "{}", n)?,
                 Value::String { data, region } => write!(f, "\"{}\"@{}", data, region)?,
+                Value::Secret { .. } => write!(f, "{HIDDEN}")?,
                 Value::Pair(l, r) => {
                     work.push(Item::Text(")"));
                     work.push(Item::Value(r));
@@ -595,6 +691,7 @@ enum Unary {
 enum Binary {
     Op(BinOp),
     Concat,
+    SecretEq,
     Pair,
     ListIndex,
     /// The function, then its argument.
@@ -637,9 +734,8 @@ fn lower(expr: &Expr) -> Arc<Node> {
         },
         ExprKind::StringConcat { left, right } => binary(Binary::Concat, left, right),
         ExprKind::StringLen(inner) => unary(Unary::StringLen, inner),
-        ExprKind::SecretEq { .. } | ExprKind::SecretErase(_) => {
-            Node::Unimplemented("`Secret` not yet implemented in interpreter")
-        }
+        ExprKind::SecretEq { left, right } => binary(Binary::SecretEq, left, right),
+        ExprKind::SecretErase(inner) => unary(Unary::Drop, inner),
         ExprKind::Let {
             name, value, body, ..
         }
@@ -1103,6 +1199,9 @@ impl Interpreter {
                         return Err(RuntimeError::StringEscaped(data.clone()));
                     }
                 }
+                if matches!(&value, Value::Secret { region, .. } if *region == name) {
+                    return Err(RuntimeError::SecretEscaped);
+                }
                 return Ok(State::Value(value));
             }
         };
@@ -1184,8 +1283,10 @@ impl Interpreter {
                     found: val.type_name().to_string(),
                 }),
             },
-            // Evaluate and discard
-            Unary::Drop => Ok(Value::Unit),
+            Unary::Drop => {
+                val.erase_secrets();
+                Ok(Value::Unit)
+            }
             Unary::Copy => {
                 // Only unrestricted types can be copied - linear types (String, etc.) cannot
                 if val.is_linear() {
@@ -1231,6 +1332,15 @@ impl Interpreter {
         Ok(State::Value(match op {
             Binary::Op(op) => self.eval_binop(op, left, right)?,
             Binary::Concat => self.eval_string_concat(left, right)?,
+            Binary::SecretEq => match (left.lent_secret(), right.lent_secret()) {
+                (Some(a), Some(b)) => Value::Bool(a.same(b)),
+                _ => {
+                    return Err(RuntimeError::TypeError {
+                        expected: "two borrowed secrets".to_string(),
+                        found: format!("{}, {}", left.type_name(), right.type_name()),
+                    });
+                }
+            },
             Binary::Pair => Value::pair(left, right),
             Binary::ListIndex => match (&left, &right) {
                 (Value::List(elements), Value::I32(i)) => list_element(elements, *i as usize)?,
@@ -1469,7 +1579,7 @@ impl Interpreter {
             .clone();
 
         // Mark as consumed for linear types
-        if matches!(value, Value::String { .. }) {
+        if matches!(value, Value::String { .. } | Value::Secret { .. }) {
             self.env.mark_consumed(name);
         }
 
@@ -1741,6 +1851,24 @@ mod tests {
 
     fn dummy_expr(kind: ExprKind) -> Expr {
         Expr::new(kind, Span::dummy())
+    }
+
+    /// Two threads compare the same secrets, each in the other order.
+    #[test]
+    fn a_comparison_of_secrets_does_not_wait_for_another() {
+        let secret = || Arc::new(SecretBytes(Mutex::new(vec![7; 32].into())));
+        let (a, b) = (secret(), secret());
+        let (done, ended) = std::sync::mpsc::channel();
+        for (a, b) in [(a.clone(), b.clone()), (b, a)] {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                done.send((0..100_000).all(|_| a.same(&b))).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            let same = ended.recv_timeout(std::time::Duration::from_secs(30));
+            assert_eq!(same, Ok(true));
+        }
     }
 
     #[test]

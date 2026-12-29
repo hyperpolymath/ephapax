@@ -145,7 +145,11 @@ const OFFSET_STRING_MOVE: u32 = 12;
 const OFFSET_REGION_KEEP: u32 = 13;
 const OFFSET_WIPE: u32 = 14;
 
-/// Number of runtime helper functions emitted in the code section.
+/// Only in a module that compares secrets: see [`compares_secrets`].
+const OFFSET_SECRET_EQ: u32 = NUM_RUNTIME_FNS;
+
+/// Number of runtime helper functions emitted in the code section, without
+/// the one at [`OFFSET_SECRET_EQ`].
 const NUM_RUNTIME_FNS: u32 = 15;
 
 // ---------------------------------------------------------------------------
@@ -209,10 +213,6 @@ impl std::error::Error for CodegenError {}
 /// module instead of planting an `unreachable` trap.
 pub const UNSUPPORTED_PREFIX: &str = "unsupported in codegen";
 
-/// Step 1 of docs/specs/SECRET-TYPE-PROPOSAL.adoc has the rules of the type
-/// `Secret` and no code for it, so no program with one can run.
-pub const NOT_RUNNABLE_YET: &str = "the compiler checks the rules of `Secret`, but it cannot make code for a secret yet, so this program cannot run";
-
 /// Message prefix of the [`CodegenError`] for a program the type checker
 /// rejects. Codegen reads the checker's type table (v2 plan rung E5), so
 /// it only lowers well-typed programs.
@@ -252,14 +252,7 @@ fn first_unsupported_in(
             span.start, span.end
         ))
     }
-    let secret = |ty: &Ty| ty.mentions_secret();
     let here = match &expr.kind {
-        ExprKind::SecretEq { .. } | ExprKind::SecretErase(_) => {
-            Some(unsupported(NOT_RUNNABLE_YET, expr.span))
-        }
-        _ if types.and_then(|t| t.get(&expr.id)).is_some_and(secret) => {
-            Some(unsupported(NOT_RUNNABLE_YET, expr.span))
-        }
         ExprKind::Perform { op, .. } => Some(unsupported(
             &format!("effect operation `perform {op}` has no wasm lowering"),
             expr.span,
@@ -324,7 +317,14 @@ fn first_unsupported_in(
     if here.is_some() {
         return here;
     }
-    let children: Vec<&Expr> = match &expr.kind {
+    children(expr)
+        .into_iter()
+        .find_map(|child| first_unsupported_in(child, types, unstable_core))
+}
+
+/// The direct sub-expressions of `expr`.
+fn children(expr: &Expr) -> Vec<&Expr> {
+    match &expr.kind {
         ExprKind::Lit(_)
         | ExprKind::Var(_)
         | ExprKind::TypeApp { .. }
@@ -383,10 +383,14 @@ fn first_unsupported_in(
         ExprKind::UnaryOp { operand, .. } => vec![operand],
         ExprKind::ListIndex { list, index } => vec![list, index],
         ExprKind::TupleIndex { tuple, .. } => vec![tuple],
-    };
-    children
-        .into_iter()
-        .find_map(|child| first_unsupported_in(child, types, unstable_core))
+    }
+}
+
+/// If `expr` compares secrets, so that the module needs the helper
+/// [`gen_secret_eq`].
+fn compares_secrets(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::SecretEq { .. })
+        || children(expr).into_iter().any(compares_secrets)
 }
 
 /// Check every function body using [`first_unsupported`].
@@ -422,12 +426,6 @@ fn validate_supported_in(
     unstable_core: bool,
 ) -> Result<(), CodegenError> {
     for decl in &module.decls {
-        // A signature can have a secret that no expression shows.
-        if signature_types(decl).any(Ty::mentions_secret) {
-            return Err(CodegenError(format!(
-                "{UNSUPPORTED_PREFIX}: {NOT_RUNNABLE_YET}"
-            )));
-        }
         let (name, expr, kind) = match decl {
             Decl::Fn { name, body, .. } => (name, body, "function"),
             Decl::Const { name, value, .. } => (name, value, "constant"),
@@ -448,24 +446,6 @@ fn validate_supported_in(
         }
     }
     Ok(())
-}
-
-/// The types in the signatures of the functions that `decl` declares.
-fn signature_types(decl: &Decl) -> impl Iterator<Item = &Ty> {
-    let signatures: Vec<_> = match decl {
-        Decl::Fn { params, ret_ty, .. } => vec![(params, ret_ty)],
-        Decl::Extern { items, .. } => items
-            .iter()
-            .filter_map(|item| match item {
-                ExternItem::Fn { params, ret_ty, .. } => Some((params, ret_ty)),
-                ExternItem::Type { .. } => None,
-            })
-            .collect(),
-        Decl::Type { .. } | Decl::Const { .. } | Decl::Data { .. } => Vec::new(),
-    };
-    signatures
-        .into_iter()
-        .flat_map(|(params, ret_ty)| params.iter().map(|(_, ty)| ty).chain([ret_ty]))
 }
 
 /// "the recursive type `IntList`" for the first recursive type in `ty`,
@@ -504,7 +484,8 @@ fn recursive_name(ty: &Ty) -> Option<String> {
 /// - `Ty::Borrow { mutable: true, .. }` → `ExclBorrow` (typed-wasm L7
 ///   alias-exclusion fires on these)
 /// - `Ty::Borrow { mutable: false, .. }` → `SharedBorrow`
-/// - `Ty::Ref { linearity: Linear, .. }`, `Ty::String(_)` → `Linear`
+/// - `Ty::Ref { linearity: Linear, .. }`, `Ty::String(_)`, `Ty::Secret(_)`
+///   → `Linear`
 /// - `Ty::Region { inner, .. }`, `Ty::ForAll { body, .. }` → recurse
 /// - any other type that `Ty::is_linear` accepts (a product, sum, tuple or
 ///   list with a linear component) → `Linear`
@@ -517,7 +498,7 @@ fn ty_to_ownership_kind(ty: &Ty) -> ownership::OwnershipKind {
             linearity: Linearity::Linear,
             ..
         } => ownership::OwnershipKind::Linear,
-        Ty::String(_) => ownership::OwnershipKind::Linear,
+        Ty::String(_) | Ty::Secret(_) => ownership::OwnershipKind::Linear,
         Ty::Region { inner, .. } => ty_to_ownership_kind(inner),
         Ty::ForAll { body, .. } => ty_to_ownership_kind(body),
         // A product, sum, tuple or list holding a linear component is
@@ -746,6 +727,11 @@ pub struct Codegen {
     /// Closure optimization enabled (minimal capture sets)
     optimize_closures: bool,
 
+    /// If the module has the runtime helper [`gen_secret_eq`]. Each function
+    /// index after the helpers depends on it, so it is set before the first
+    /// one is used.
+    compares_secrets: bool,
+
     /// Imports declared via `extern "abi" { ... }` blocks. Populated by
     /// `collect_extern_imports` before user-fn collection so the
     /// runtime helper and user-fn indices can be shifted past them.
@@ -853,6 +839,7 @@ impl Codegen {
             constants: std::collections::HashSet::new(),
             debug_info: None,
             optimize_closures: false,
+            compares_secrets: false,
             extern_imports: Vec::new(),
             extern_fn_indices: HashMap::new(),
             extern_type_names: std::collections::HashSet::new(),
@@ -957,8 +944,12 @@ impl Codegen {
     fn fn_wipe(&self) -> u32 {
         self.import_count() + OFFSET_WIPE
     }
+    /// Index of the runtime helper that compares 2 secrets.
+    fn fn_secret_eq(&self) -> u32 {
+        self.import_count() + OFFSET_SECRET_EQ
+    }
     fn first_user_fn(&self) -> u32 {
-        self.import_count() + NUM_RUNTIME_FNS
+        self.import_count() + NUM_RUNTIME_FNS + u32::from(self.compares_secrets)
     }
 
     /// Enable closure optimization (minimal capture sets)
@@ -1027,6 +1018,8 @@ impl Codegen {
         if let Some(err) = first_unsupported_typed(main_expr, &self.types) {
             return Err(err);
         }
+
+        self.compares_secrets = compares_secrets(main_expr);
 
         // Register main as a user function so lambda index calculation is correct.
         // compile_lambda uses user_fns.len() to compute function/table indices.
@@ -1140,6 +1133,11 @@ impl Codegen {
         // Extern imports MUST be collected first so the import_count
         // is correct before any runtime helper or user fn indices are
         // assigned. See phase 2B-ii of #43.
+        self.compares_secrets = ast.decls.iter().any(|decl| match decl {
+            Decl::Fn { body, .. } => compares_secrets(body),
+            Decl::Const { value, .. } => compares_secrets(value),
+            _ => false,
+        });
         self.collect_extern_imports(ast);
         self.collect_user_fns(ast)?;
         self.populate_data_ctors(ast);
@@ -1614,6 +1612,14 @@ impl Codegen {
         // 16: wipe  () -> ()
         func_sec.function(TYPE_VOID_VOID);
         code_sec.function(&gen_wipe());
+
+        // 17: secret_eq  (i32, i32) -> i32
+        if self.compares_secrets {
+            func_sec.function(TYPE_I32_I32_I32);
+            let (f, sites) = gen_secret_eq();
+            code_sec.function(&f);
+            self.record_access_sites(self.fn_secret_eq(), &sites);
+        }
     }
 
     /// Append user-defined functions from the AST.
@@ -1731,9 +1737,21 @@ impl Codegen {
         let mut exports = ExportSection::new();
         self.add_runtime_exports(&mut exports);
 
-        // Export all user functions by name
+        // Export the user functions by name
         for decl in &ast.decls {
-            if let Decl::Fn { name, .. } = decl {
+            if let Decl::Fn {
+                name,
+                params,
+                ret_ty,
+                ..
+            } = decl
+            {
+                // The host cannot give a secret away, or take one from the
+                // program, except through an `extern` function.
+                let mut types = params.iter().map(|(_, ty)| ty).chain([ret_ty]);
+                if types.any(Ty::mentions_secret) {
+                    continue;
+                }
                 if let Some(info) = self.user_fns.get(name.as_str()) {
                     let idx = match name.as_str() {
                         "main" => self.exported_main(),
@@ -2573,6 +2591,11 @@ impl Codegen {
             ExprKind::StringNew { region: _, value } => self.compile_string_new(func, value),
             ExprKind::StringConcat { left, right } => self.compile_string_concat(func, left, right),
             ExprKind::StringLen(inner) => self.compile_string_len(func, inner),
+            ExprKind::SecretEq { left, right } => {
+                self.compile_expr(func, left);
+                self.compile_expr(func, right);
+                func.instruction(&Instruction::Call(self.fn_secret_eq()));
+            }
             ExprKind::Let {
                 name,
                 ty,
@@ -2630,7 +2653,7 @@ impl Codegen {
             ExprKind::Fold { value, .. } | ExprKind::Unfold(value) => {
                 self.compile_expr(func, value);
             }
-            ExprKind::Drop(inner) => {
+            ExprKind::Drop(inner) | ExprKind::SecretErase(inner) => {
                 self.compile_expr(func, inner);
                 // Mark the local as consumed if it's a variable
                 if let ExprKind::Var(name) = &inner.kind {
@@ -2661,11 +2684,7 @@ impl Codegen {
             // trap instead of calling an import index that does not exist
             // (the old raw-FFI lowering called index 100+, outside the
             // import section, probe g5).
-            ExprKind::FFI { .. }
-            | ExprKind::Perform { .. }
-            | ExprKind::Handle { .. }
-            | ExprKind::SecretEq { .. }
-            | ExprKind::SecretErase(_) => {
+            ExprKind::FFI { .. } | ExprKind::Perform { .. } | ExprKind::Handle { .. } => {
                 func.instruction(&wasm_encoder::Instruction::Unreachable);
             }
             ExprKind::Match { scrutinee, arms } => self.compile_match(func, scrutinee, arms),
@@ -3898,7 +3917,7 @@ impl Codegen {
     /// [`Self::gen_string_move`].
     fn move_value(&mut self, func: &mut Function, ty: &Ty, start: u32, down: u32) {
         match ty {
-            Ty::String(_) => {
+            Ty::String(_) | Ty::Secret(_) => {
                 func.instruction(&Instruction::LocalGet(start));
                 func.instruction(&Instruction::LocalGet(down));
                 func.instruction(&Instruction::Call(self.fn_string_move()));
@@ -4043,7 +4062,7 @@ impl Codegen {
     fn wipe_value(&mut self, func: &mut Function, ty: &Ty) {
         use wasm_encoder::BlockType::Empty;
         match ty {
-            Ty::String(_) => {
+            Ty::String(_) | Ty::Secret(_) => {
                 func.instruction(&Instruction::Call(self.fn_string_drop()));
             }
             Ty::Region { inner, .. } => self.wipe_value(func, inner),
@@ -4532,12 +4551,86 @@ fn move_entry(func: &mut Function, entry: u32, from: u32, to: u32) {
 /// each part of its memory is.
 fn can_move(ty: &Ty) -> bool {
     match ty {
-        Ty::Base(_) | Ty::String(_) => true,
+        Ty::Base(_) | Ty::String(_) | Ty::Secret(_) => true,
         Ty::Region { inner, .. } | Ty::List(inner) => can_move(inner),
         Ty::Prod { left, right } | Ty::Sum { left, right } => can_move(left) && can_move(right),
         Ty::Tuple(elements) => elements.len() > 2 && elements.iter().all(can_move),
         _ => false,
     }
+}
+
+/// Compare 2 secrets: `(a: i32, b: i32) -> i32` (1 or 0). The lengths are
+/// not secret. If they are the same, it reads each byte, and no branch and no
+/// address depends on one: a comparison that stops at the first difference
+/// shows by its time where that is.
+fn gen_secret_eq() -> (Function, Vec<(u32, u32)>) {
+    use wasm_encoder::BlockType::Empty;
+    // locals: 2 = bytes that are left, 3 = bytes of a, 4 = bytes of b,
+    // 5 = the bits that differ
+    let mut f = Function::new(vec![(4, ValType::I32)]);
+    let mut sites = Vec::new();
+    let byte = wasm_encoder::MemArg {
+        offset: 0,
+        align: 0,
+        memory_index: 0,
+    };
+    let mut field = |f: &mut Function, secret, field, offset| {
+        f.instruction(&Instruction::LocalGet(secret));
+        sites.push((field, f.byte_len() as u32));
+        f.instruction(&Instruction::I32Load(mem_arg(offset)));
+    };
+
+    field(&mut f, 0, carriers::FIELD_LEN, 4);
+    f.instruction(&Instruction::LocalTee(2));
+    field(&mut f, 1, carriers::FIELD_LEN, 4);
+    for i in [
+        Instruction::I32Ne,
+        Instruction::If(Empty),
+        Instruction::I32Const(0),
+        Instruction::Return,
+        Instruction::End,
+    ] {
+        f.instruction(&i);
+    }
+    field(&mut f, 0, carriers::FIELD_PTR, 0);
+    f.instruction(&Instruction::LocalSet(3));
+    field(&mut f, 1, carriers::FIELD_PTR, 0);
+    f.instruction(&Instruction::LocalSet(4));
+
+    for i in [
+        Instruction::Block(Empty),
+        Instruction::Loop(Empty),
+        Instruction::LocalGet(2),
+        Instruction::I32Eqz,
+        Instruction::BrIf(1),
+        // left -= 1
+        Instruction::LocalGet(2),
+        Instruction::I32Const(1),
+        Instruction::I32Sub,
+        Instruction::LocalSet(2),
+        // differ |= a[left] ^ b[left]
+        Instruction::LocalGet(3),
+        Instruction::LocalGet(2),
+        Instruction::I32Add,
+        Instruction::I32Load8U(byte),
+        Instruction::LocalGet(4),
+        Instruction::LocalGet(2),
+        Instruction::I32Add,
+        Instruction::I32Load8U(byte),
+        Instruction::I32Xor,
+        Instruction::LocalGet(5),
+        Instruction::I32Or,
+        Instruction::LocalSet(5),
+        Instruction::Br(0),
+        Instruction::End,
+        Instruction::End,
+        Instruction::LocalGet(5),
+        Instruction::I32Eqz,
+        Instruction::End,
+    ] {
+        f.instruction(&i);
+    }
+    (f, sites)
 }
 
 /// Exit the region, but keep what was allocated from `kept` on:

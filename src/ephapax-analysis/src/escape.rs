@@ -141,12 +141,12 @@ impl EscapeAnalysis {
                 Self::analyze_expr(value, escaping, in_escaping_context);
             }
 
-            ExprKind::StringConcat { left, right } => {
+            ExprKind::StringConcat { left, right } | ExprKind::SecretEq { left, right } => {
                 Self::analyze_expr(left, escaping, in_escaping_context);
                 Self::analyze_expr(right, escaping, in_escaping_context);
             }
 
-            ExprKind::StringLen(inner) => {
+            ExprKind::StringLen(inner) | ExprKind::SecretErase(inner) => {
                 Self::analyze_expr(inner, escaping, in_escaping_context);
             }
 

@@ -209,6 +209,10 @@ impl std::error::Error for CodegenError {}
 /// module instead of planting an `unreachable` trap.
 pub const UNSUPPORTED_PREFIX: &str = "unsupported in codegen";
 
+/// Step 1 of docs/specs/SECRET-TYPE-PROPOSAL.adoc has the rules of the type
+/// `Secret` and no code for it, so no program with one can run.
+pub const NOT_RUNNABLE_YET: &str = "the compiler checks the rules of `Secret`, but it cannot make code for a secret yet, so this program cannot run";
+
 /// Message prefix of the [`CodegenError`] for a program the type checker
 /// rejects. Codegen reads the checker's type table (v2 plan rung E5), so
 /// it only lowers well-typed programs.
@@ -248,7 +252,14 @@ fn first_unsupported_in(
             span.start, span.end
         ))
     }
+    let secret = |ty: &Ty| ty.mentions_secret();
     let here = match &expr.kind {
+        ExprKind::SecretEq { .. } | ExprKind::SecretErase(_) => {
+            Some(unsupported(NOT_RUNNABLE_YET, expr.span))
+        }
+        _ if types.and_then(|t| t.get(&expr.id)).is_some_and(secret) => {
+            Some(unsupported(NOT_RUNNABLE_YET, expr.span))
+        }
         ExprKind::Perform { op, .. } => Some(unsupported(
             &format!("effect operation `perform {op}` has no wasm lowering"),
             expr.span,
@@ -319,9 +330,11 @@ fn first_unsupported_in(
         | ExprKind::TypeApp { .. }
         | ExprKind::StringNew { .. } => vec![],
         ExprKind::StringConcat { left, right }
+        | ExprKind::SecretEq { left, right }
         | ExprKind::Pair { left, right }
         | ExprKind::BinOp { left, right, .. } => vec![left, right],
         ExprKind::StringLen(e)
+        | ExprKind::SecretErase(e)
         | ExprKind::Fst(e)
         | ExprKind::Snd(e)
         | ExprKind::Deref(e)
@@ -409,6 +422,12 @@ fn validate_supported_in(
     unstable_core: bool,
 ) -> Result<(), CodegenError> {
     for decl in &module.decls {
+        // A signature can have a secret that no expression shows.
+        if signature_types(decl).any(Ty::mentions_secret) {
+            return Err(CodegenError(format!(
+                "{UNSUPPORTED_PREFIX}: {NOT_RUNNABLE_YET}"
+            )));
+        }
         let (name, expr, kind) = match decl {
             Decl::Fn { name, body, .. } => (name, body, "function"),
             Decl::Const { name, value, .. } => (name, value, "constant"),
@@ -431,6 +450,24 @@ fn validate_supported_in(
     Ok(())
 }
 
+/// The types in the signatures of the functions that `decl` declares.
+fn signature_types(decl: &Decl) -> impl Iterator<Item = &Ty> {
+    let signatures: Vec<_> = match decl {
+        Decl::Fn { params, ret_ty, .. } => vec![(params, ret_ty)],
+        Decl::Extern { items, .. } => items
+            .iter()
+            .filter_map(|item| match item {
+                ExternItem::Fn { params, ret_ty, .. } => Some((params, ret_ty)),
+                ExternItem::Type { .. } => None,
+            })
+            .collect(),
+        Decl::Type { .. } | Decl::Const { .. } | Decl::Data { .. } => Vec::new(),
+    };
+    signatures
+        .into_iter()
+        .flat_map(|(params, ret_ty)| params.iter().map(|(_, ty)| ty).chain([ret_ty]))
+}
+
 /// "the recursive type `IntList`" for the first recursive type in `ty`,
 /// by the name of its `data` type. `None` if `ty` has no recursive type.
 fn recursive_name(ty: &Ty) -> Option<String> {
@@ -440,7 +477,7 @@ fn recursive_name(ty: &Ty) -> Option<String> {
             "the recursive type `{}`",
             var.trim_start_matches('#')
         )),
-        Ty::Base(_) | Ty::String(_) | Ty::Var(_) | Ty::Unif(_) => None,
+        Ty::Base(_) | Ty::String(_) | Ty::Secret(_) | Ty::Var(_) | Ty::Unif(_) => None,
         Ty::Ref { inner, .. }
         | Ty::Region { inner, .. }
         | Ty::Borrow { inner, .. }
@@ -2624,7 +2661,11 @@ impl Codegen {
             // trap instead of calling an import index that does not exist
             // (the old raw-FFI lowering called index 100+, outside the
             // import section, probe g5).
-            ExprKind::FFI { .. } | ExprKind::Perform { .. } | ExprKind::Handle { .. } => {
+            ExprKind::FFI { .. }
+            | ExprKind::Perform { .. }
+            | ExprKind::Handle { .. }
+            | ExprKind::SecretEq { .. }
+            | ExprKind::SecretErase(_) => {
                 func.instruction(&wasm_encoder::Instruction::Unreachable);
             }
             ExprKind::Match { scrutinee, arms } => self.compile_match(func, scrutinee, arms),
@@ -2953,11 +2994,11 @@ impl Codegen {
                 ExprKind::Borrow { inner, .. } | ExprKind::Deref(inner) | ExprKind::Drop(inner) => {
                     collect(inner, bound, free, seen);
                 }
-                ExprKind::StringConcat { left, right } => {
+                ExprKind::StringConcat { left, right } | ExprKind::SecretEq { left, right } => {
                     collect(left, bound, free, seen);
                     collect(right, bound, free, seen);
                 }
-                ExprKind::StringLen(inner) => {
+                ExprKind::StringLen(inner) | ExprKind::SecretErase(inner) => {
                     collect(inner, bound, free, seen);
                 }
                 ExprKind::Copy(inner) => {

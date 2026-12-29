@@ -39,12 +39,8 @@ struct EphapaxParser;
 
 /// Parse source code into an expression
 pub fn parse(source: &str) -> Result<Expr, Vec<ParseError>> {
-    let pairs = EphapaxParser::parse(Rule::expression_only, source).map_err(|e| {
-        vec![ParseError::Syntax {
-            message: e.to_string(),
-            span: Span::dummy(),
-        }]
-    })?;
+    let pairs = EphapaxParser::parse(Rule::expression_only, source)
+        .map_err(|e| vec![ParseError::from_pest(&e, source)])?;
     refuse_unimplemented(pairs.clone())?;
 
     let pair = pairs
@@ -61,12 +57,8 @@ pub fn parse(source: &str) -> Result<Expr, Vec<ParseError>> {
 
 /// Parse source code into a module (multiple declarations)
 pub fn parse_module(source: &str, name: &str) -> Result<Module, Vec<ParseError>> {
-    let pairs = EphapaxParser::parse(Rule::module, source).map_err(|e| {
-        vec![ParseError::Syntax {
-            message: e.to_string(),
-            span: Span::dummy(),
-        }]
-    })?;
+    let pairs = EphapaxParser::parse(Rule::module, source)
+        .map_err(|e| vec![ParseError::from_pest(&e, source)])?;
     refuse_unimplemented(pairs.clone())?;
 
     let pair = pairs
@@ -703,6 +695,13 @@ fn parse_type_atom(pair: pest::iterators::Pair<Rule>) -> Result<Ty, ParseError> 
                 .map(parse_identifier)
                 .unwrap_or_else(|| SmolStr::from("default"));
             Ok(Ty::String(region))
+        }
+        Rule::secret_ty => {
+            let region = inner
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::identifier)
+                .map_or_else(|| SmolStr::from("default"), parse_identifier);
+            Ok(Ty::Secret(region))
         }
         Rule::borrow_ty => {
             let mut children = inner.into_inner();
@@ -1865,6 +1864,13 @@ fn parse_atom_expr(pair: pest::iterators::Pair<Rule>) -> Result<Expr, ParseError
             Ok(Expr::new(ExprKind::FFI { symbol, args }, span))
         }
         Rule::string_method => parse_string_method(inner),
+        Rule::secret_method => {
+            let kind = match secret_call(inner, parse_expression)? {
+                SecretCall::Eq(left, right) => ExprKind::SecretEq { left, right },
+                SecretCall::Erase(inner) => ExprKind::SecretErase(inner),
+            };
+            Ok(Expr::new(kind, span))
+        }
         Rule::inl_expr => {
             let mut parts = inner.into_inner();
             let ty = parse_type(
@@ -2020,6 +2026,42 @@ fn parse_atom_expr(pair: pest::iterators::Pair<Rule>) -> Result<Expr, ParseError
             message: format!("Unexpected atom expression: {:?}", inner.as_rule()),
             span,
         }),
+    }
+}
+
+/// `Secret.<method>(...)`, for the two parsers.
+enum SecretCall<E> {
+    /// `Secret.eq(&a, &b)`
+    Eq(Box<E>, Box<E>),
+    /// `Secret.erase(a)`
+    Erase(Box<E>),
+}
+
+/// The operation of a `secret_method`, with `parse` for its arguments.
+fn secret_call<E>(
+    pair: pest::iterators::Pair<Rule>,
+    parse: fn(pest::iterators::Pair<Rule>) -> Result<E, ParseError>,
+) -> Result<SecretCall<E>, ParseError> {
+    let span = span_from_pair(&pair);
+    let mut method = SmolStr::default();
+    let mut args = Vec::new();
+    for item in pair.into_inner() {
+        match item.as_rule() {
+            Rule::identifier => method = parse_identifier(item),
+            Rule::expr_list => {
+                for arg in item.into_inner() {
+                    args.push(Box::new(parse(arg)?));
+                }
+            }
+            _ => {}
+        }
+    }
+    let count = args.len();
+    let mut args = args.into_iter();
+    match (method.as_str(), count, args.next(), args.next()) {
+        ("eq", 2, Some(left), Some(right)) => Ok(SecretCall::Eq(left, right)),
+        ("erase", 1, Some(inner), None) => Ok(SecretCall::Erase(inner)),
+        _ => Err(ParseError::secret_method(&method, count, span)),
     }
 }
 

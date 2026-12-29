@@ -250,7 +250,7 @@ data_variant = constructor_name , [ "(" , [ ty_list ] , ")" ] ;
 ty_list = ty , { "," , ty } ;
 
 (* Constructor names start with uppercase *)
-constructor_name = ASCII_ALPHA_UPPER , { ASCII_ALPHANUMERIC | "_" } ; (* atomic: no white space between the parts *)
+constructor_name = !( secret_word ) , ASCII_ALPHA_UPPER , { ASCII_ALPHANUMERIC | "_" } ; (* atomic: no white space between the parts *)
 
 sum_type_def = [ "|" ] , sum_variant , { "|" , sum_variant } ;
 sum_variant = identifier , [ "(" , ty , ")" ] ;
@@ -266,6 +266,7 @@ sum_ty = type_atom , { ( "+" | unimplemented_prod_ty ) , type_atom } ;
 
 type_atom = base_ty
           | string_ty
+          | secret_ty
           | borrow_ty
           | list_ty
           | product_ty
@@ -290,6 +291,11 @@ base_ty = unit_ty | "Bool" | "I32" | "I64" | "F32" | "F64" ;
 unit_ty = "()" ;
 
 string_ty = "String" , [ "@" , identifier ] ;
+
+secret_ty = secret_word , [ "@" , identifier ] ;
+
+(* Not the start of a longer name, such as `Secretary`. *)
+secret_word = "Secret" , !( ASCII_ALPHANUMERIC | "_" ) ; (* atomic: no white space between the parts *)
 
 borrow_ty = "&" , [ mut_marker ] , type_atom ;
 
@@ -447,6 +453,7 @@ atom_expr = unimplemented_comptime_splice
           | perform_expr
           | ffi_expr
           | string_method
+          | secret_method
           | inl_expr
           | inr_expr
           | borrow_expr
@@ -486,6 +493,9 @@ record_field_assign = identifier , ":" , ty , "=" , expression
                     ;
 
 string_method = "String" , "." , identifier , [ "@" , identifier ] , "(" , [ expr_list ] , ")" ;
+
+(* Secret.eq(&a, &b) and Secret.erase(a) *)
+secret_method = secret_word , "." , identifier , "(" , [ expr_list ] , ")" ;
 
 expr_list = expression , { "," , expression } ;
 
@@ -527,7 +537,7 @@ escape = "\" , ( "n" | "r" | "t" | "\" | '"' ) ; (* atomic: no white space betwe
 identifier = !( keyword_boundary ) , ( ASCII_ALPHA | "_" ) , { ASCII_ALPHANUMERIC | "_" } ; (* atomic: no white space between the parts *)
 
 (* Keywords must be followed by a non-identifier character (word boundary) *)
-keyword_boundary = ( "let!" | "let" | "in" | "fn" | "if" | "then" | "else" | "region" | "case" | "of" | "inl" | "inr" | "end" | "fst" | "snd" | "drop" | "copy" | "type" | "data" | "match" | "extern" | "true" | "false" | "pub" | "import" | "module" | "linear" | "mut" | "perform" | "handle" | "with" | "return" | "resume" | "once" | "multi" | "Bool" | "I32" | "I64" | "F32" | "F64" | "String" ) , !( ASCII_ALPHANUMERIC | "_" ) ;
+keyword_boundary = ( "let!" | "let" | "in" | "fn" | "if" | "then" | "else" | "region" | "case" | "of" | "inl" | "inr" | "end" | "fst" | "snd" | "drop" | "copy" | "type" | "data" | "match" | "extern" | "true" | "false" | "pub" | "import" | "module" | "linear" | "mut" | "perform" | "handle" | "with" | "return" | "resume" | "once" | "multi" | "Bool" | "I32" | "I64" | "F32" | "F64" | "String" | "Secret" ) , !( ASCII_ALPHANUMERIC | "_" ) ;
 
 keyword = "let"
         | "let!"
@@ -570,6 +580,7 @@ keyword = "let"
         | "F32"
         | "F64"
         | "String"
+        | "Secret"
         ;
 
 WHITESPACE = " " | ? TAB ? | ? LF ? | ? CR ? ; (* silent: no node in the parse tree *)

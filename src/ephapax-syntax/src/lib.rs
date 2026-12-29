@@ -67,6 +67,11 @@ pub enum Ty {
     /// String allocated in a region
     String(RegionName),
 
+    /// A key, password or token in a region
+    /// (docs/specs/SECRET-TYPE-PROPOSAL.adoc). It has the layout of a
+    /// `String`, but a program can only compare it, erase it, or pass it on.
+    Secret(RegionName),
+
     /// Reference with linearity
     Ref {
         linearity: Linearity,
@@ -138,7 +143,7 @@ impl Ty {
     /// and linear bindings identically.
     pub fn references_region(&self, region: &RegionName) -> bool {
         match self {
-            Ty::String(r) => r == region,
+            Ty::String(r) | Ty::Secret(r) => r == region,
             Ty::Region { name, inner } => name == region || inner.references_region(region),
             Ty::Ref { inner, .. } => inner.references_region(region),
             Ty::Fun { param, ret } => {
@@ -184,7 +189,7 @@ impl Ty {
     /// So `mu X. () + (String * X)` is linear, as `String` is.
     pub fn is_linear(&self) -> bool {
         match self {
-            Ty::String(_) => true,
+            Ty::String(_) | Ty::Secret(_) => true,
             Ty::Ref {
                 linearity: Linearity::Linear,
                 ..
@@ -197,6 +202,41 @@ impl Ty {
             Ty::Tuple(elements) => elements.iter().any(Ty::is_linear),
             Ty::List(inner) => inner.is_linear(),
             _ => false,
+        }
+    }
+
+    /// If a value of this type owns a [`Ty::Secret`], so that losing the
+    /// value loses the secret. A borrow or a function does not own one.
+    pub fn owns_secret(&self) -> bool {
+        match self {
+            Ty::Borrow { .. } | Ty::Fun { .. } | Ty::Effectful { .. } => false,
+            _ => self.secret_inside(Ty::owns_secret),
+        }
+    }
+
+    /// If [`Ty::Secret`] is anywhere in this type.
+    pub fn mentions_secret(&self) -> bool {
+        self.secret_inside(Ty::mentions_secret)
+    }
+
+    /// If this is [`Ty::Secret`], or `inside` holds for a part of it.
+    fn secret_inside(&self, inside: fn(&Ty) -> bool) -> bool {
+        match self {
+            Ty::Secret(_) => true,
+            Ty::Base(_) | Ty::String(_) | Ty::Var(_) | Ty::Unif(_) => false,
+            Ty::Ref { inner, .. }
+            | Ty::Region { inner, .. }
+            | Ty::Borrow { inner, .. }
+            | Ty::ForAll { body: inner, .. }
+            | Ty::Mu { body: inner, .. }
+            | Ty::List(inner) => inside(inner),
+            Ty::Fun { param: a, ret: b }
+            | Ty::Effectful {
+                param: a, ret: b, ..
+            }
+            | Ty::Prod { left: a, right: b }
+            | Ty::Sum { left: a, right: b } => inside(a) || inside(b),
+            Ty::Tuple(elements) => elements.iter().any(inside),
         }
     }
 
@@ -226,7 +266,7 @@ impl Ty {
                 left: Box::new(left.subst_var(var, replacement)),
                 right: Box::new(right.subst_var(var, replacement)),
             },
-            Ty::String(r) => Ty::String(r.clone()),
+            Ty::String(_) | Ty::Secret(_) => self.clone(),
             Ty::Ref { linearity, inner } => Ty::Ref {
                 linearity: *linearity,
                 inner: Box::new(inner.subst_var(var, replacement)),
@@ -263,7 +303,7 @@ impl Ty {
     pub fn contains_unif(&self, id: u32) -> bool {
         match self {
             Ty::Unif(i) => *i == id,
-            Ty::Base(_) | Ty::Var(_) | Ty::String(_) => false,
+            Ty::Base(_) | Ty::Var(_) | Ty::String(_) | Ty::Secret(_) => false,
             Ty::Fun { param, ret } => param.contains_unif(id) || ret.contains_unif(id),
             Ty::Prod { left, right } | Ty::Sum { left, right } => {
                 left.contains_unif(id) || right.contains_unif(id)
@@ -289,7 +329,7 @@ impl Ty {
                     self.clone()
                 }
             }
-            Ty::Base(_) | Ty::Var(_) | Ty::String(_) => self.clone(),
+            Ty::Base(_) | Ty::Var(_) | Ty::String(_) | Ty::Secret(_) => self.clone(),
             Ty::Fun { param, ret } => Ty::Fun {
                 param: Box::new(param.resolve(solutions)),
                 ret: Box::new(ret.resolve(solutions)),
@@ -532,6 +572,13 @@ pub enum ExprKind {
     /// String length (borrows)
     StringLen(Box<Expr>),
 
+    // ===== Secret operations =====
+    /// `Secret.eq(&a, &b)`: if two secrets have the same bytes (borrows)
+    SecretEq { left: Box<Expr>, right: Box<Expr> },
+
+    /// `Secret.erase(a)`: overwrite a secret with zeros (consumes)
+    SecretErase(Box<Expr>),
+
     // ===== Bindings =====
     /// Let binding: let x = e1 in e2
     Let {
@@ -725,11 +772,13 @@ impl Expr {
             | ExprKind::TypeApp { .. }
             | ExprKind::StringNew { .. } => vec![],
             ExprKind::StringConcat { left, right }
+            | ExprKind::SecretEq { left, right }
             | ExprKind::Pair { left, right }
             | ExprKind::BinOp { left, right, .. } => vec![left, right],
             ExprKind::App { func, arg } => vec![func, arg],
             ExprKind::ListIndex { list, index } => vec![list, index],
             ExprKind::StringLen(e)
+            | ExprKind::SecretErase(e)
             | ExprKind::Fst(e)
             | ExprKind::Snd(e)
             | ExprKind::Deref(e)

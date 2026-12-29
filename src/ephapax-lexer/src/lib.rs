@@ -148,6 +148,9 @@ pub enum TokenKind {
     #[token("String")]
     TyString,
 
+    #[token("Secret")]
+    TySecret,
+
     // ===== Operators =====
     #[token("+")]
     Plus,
@@ -354,6 +357,7 @@ impl fmt::Display for TokenKind {
             TokenKind::TyF32 => write!(f, "F32"),
             TokenKind::TyF64 => write!(f, "F64"),
             TokenKind::TyString => write!(f, "String"),
+            TokenKind::TySecret => write!(f, "Secret"),
             TokenKind::Plus => write!(f, "+"),
             TokenKind::Minus => write!(f, "-"),
             TokenKind::Star => write!(f, "*"),
@@ -510,6 +514,7 @@ mod tests {
         assert_eq!(lex("F32"), vec![TokenKind::TyF32]);
         assert_eq!(lex("F64"), vec![TokenKind::TyF64]);
         assert_eq!(lex("String"), vec![TokenKind::TyString]);
+        assert_eq!(lex("Secret"), vec![TokenKind::TySecret]);
     }
 
     #[test]

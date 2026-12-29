@@ -49,6 +49,19 @@ pub enum ParseError {
     /// without a diagnostic (v2 plan rung E3).
     #[error("Integer literal `{literal}` is out of range for I64 (-9223372036854775808 to 9223372036854775807)")]
     IntegerOutOfRange { literal: String, span: Span },
+
+    /// A program gives its own thing the name of the built-in type.
+    #[error("`Secret` is the name of the built-in type for keys, passwords and tokens, so nothing else can have that name. Choose another one, such as `Hidden`")]
+    SecretNameTaken { span: Span },
+
+    /// An operation that `Secret` does not have, or one with the wrong
+    /// number of arguments.
+    #[error("There is no `Secret.{method}` with {arguments} argument(s). A program can only write `Secret.eq(&a, &b)` and `Secret.erase(a)`: it cannot make a secret or read one as text")]
+    SecretMethod {
+        method: String,
+        arguments: usize,
+        span: Span,
+    },
 }
 
 impl ParseError {
@@ -61,6 +74,34 @@ impl ParseError {
             ParseError::AnnotationNotEnforced { span, .. } => *span,
             ParseError::IntegerOutOfRange { span, .. } => *span,
             ParseError::Unimplemented { span, .. } => *span,
+            ParseError::SecretNameTaken { span } => *span,
+            ParseError::SecretMethod { span, .. } => *span,
+        }
+    }
+
+    /// The error for text that the grammar does not accept.
+    pub fn from_pest(error: &pest::error::Error<crate::Rule>, source: &str) -> Self {
+        let start = match error.location {
+            pest::error::InputLocation::Pos(at) | pest::error::InputLocation::Span((at, _)) => at,
+        };
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let rest = source.get(start..).unwrap_or_default();
+        if rest.split(|c| !word(c)).next() == Some("Secret") {
+            let span = Span::new(start, start + "Secret".len());
+            return ParseError::SecretNameTaken { span };
+        }
+        ParseError::Syntax {
+            message: error.to_string(),
+            span: Span::dummy(),
+        }
+    }
+
+    /// The error for `Secret.<method>` with this number of arguments.
+    pub(crate) fn secret_method(method: &str, arguments: usize, span: Span) -> Self {
+        ParseError::SecretMethod {
+            method: method.into(),
+            arguments,
+            span,
         }
     }
 
@@ -204,6 +245,13 @@ impl Report {
                             .with_message("remove it: the compiler does not check this property")
                             .with_color(Color::Red),
                     )
+                    .finish()
+            }
+
+            ParseError::SecretNameTaken { .. } | ParseError::SecretMethod { .. } => {
+                AriadneReport::build(ReportKind::Error, self.source_name.clone(), range.start)
+                    .with_message(error.to_string())
+                    .with_label(Label::new(location).with_color(Color::Red))
                     .finish()
             }
 

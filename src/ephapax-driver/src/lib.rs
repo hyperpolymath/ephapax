@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use ephapax_desugar::{DataRegistry, DesugarError, Desugarer};
 use ephapax_parser::ParseError;
-use ephapax_syntax::{Decl, ExternItem, Module};
+use ephapax_syntax::{Decl, ExternItem, Module, Ty};
 use ephapax_typing::{module_expr_types, ModuleRegistry, SpannedTypeError, TypeError};
 use ephapax_wasm::CodegenError;
 
@@ -309,15 +309,29 @@ pub fn check_program_with(program: &Program, features: Features) -> Result<(), D
         } if name == "main" && !type_params.is_empty() => Some(body.span),
         _ => None,
     });
-    if let Some(span) = generic_main {
+    // The caller of `main` is the host, which would own the secret.
+    let secret_main = root.core.decls.iter().find_map(|decl| match decl {
+        Decl::Fn {
+            name,
+            params,
+            ret_ty,
+            body,
+            ..
+        } if name == "main" => {
+            let mut tys = params.iter().map(|(_, ty)| ty).chain([ret_ty]);
+            tys.any(Ty::mentions_secret).then_some(body.span)
+        }
+        _ => None,
+    });
+    let main_error = generic_main
+        .map(|span| (TypeError::GenericMain, span))
+        .or(secret_main.map(|span| (TypeError::SecretInMain, span)));
+    if let Some((error, span)) = main_error {
         return Err(DriverError::Type {
             module: root.core.name.to_string(),
             path: root.file_path.clone(),
             source_text: root.source.clone(),
-            error: Box::new(SpannedTypeError {
-                error: TypeError::GenericMain,
-                span,
-            }),
+            error: Box::new(SpannedTypeError { error, span }),
         });
     }
     // A program is one wasm module, and codegen finds a callee by its
@@ -361,17 +375,12 @@ pub fn check_program_with(program: &Program, features: Features) -> Result<(), D
             });
         }
     }
-    // With the types, so a limit of the typed lowering (a `match` on a
-    // 64-bit component) is an error here and not only in `compile`.
-    for (m, types) in program.modules.iter().zip(&types) {
-        ephapax_wasm::validate_accepted(&m.core, types, features.unstable_core)
-            .map_err(|error| not_accepted(&m.file_path, error))?;
-    }
     // A generic function is compiled as its monomorphic copies, so the
     // copies get the same check: a copy at a wide type can meet a limit
     // that the generic body does not show.
     let generic =
         |decl: &Decl| matches!(decl, Decl::Fn { type_params, .. } if !type_params.is_empty());
+    let mut copies = None;
     if program
         .modules
         .iter()
@@ -386,6 +395,15 @@ pub fn check_program_with(program: &Program, features: Features) -> Result<(), D
                 error: Box::new(error),
             }
         })?;
+        copies = Some((merged, types));
+    }
+    // After each type error. With the types, so a limit of the typed lowering (a `match` on a
+    // 64-bit component) is an error here and not only in `compile`.
+    for (m, types) in program.modules.iter().zip(&types) {
+        ephapax_wasm::validate_accepted(&m.core, types, features.unstable_core)
+            .map_err(|error| not_accepted(&m.file_path, error))?;
+    }
+    if let Some((merged, types)) = copies {
         ephapax_wasm::validate_accepted(&merged, &types, features.unstable_core)
             .map_err(|error| not_accepted(&root.file_path, error))?;
     }

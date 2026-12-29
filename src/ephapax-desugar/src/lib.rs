@@ -684,6 +684,13 @@ impl Desugarer {
             SurfaceExprKind::StringLen(inner) => {
                 ExprKind::StringLen(Box::new(self.desugar_expr(inner)?))
             }
+            SurfaceExprKind::SecretEq { left, right } => ExprKind::SecretEq {
+                left: Box::new(self.desugar_expr(left)?),
+                right: Box::new(self.desugar_expr(right)?),
+            },
+            SurfaceExprKind::SecretErase(inner) => {
+                ExprKind::SecretErase(Box::new(self.desugar_expr(inner)?))
+            }
 
             SurfaceExprKind::Let {
                 name,
@@ -969,6 +976,7 @@ impl Desugarer {
         match ty {
             SurfaceTy::Base(b) => Ok(Ty::Base(*b)),
             SurfaceTy::String(r) => Ok(Ty::String(r.clone())),
+            SurfaceTy::Secret(r) => Ok(Ty::Secret(r.clone())),
             SurfaceTy::Ref { linearity, inner } => Ok(Ty::Ref {
                 linearity: *linearity,
                 inner: Box::new(self.desugar_ty(inner)?),
@@ -1514,8 +1522,7 @@ impl Desugarer {
             && !matches!(arms[0].pattern, Pattern::Constructor { .. })
             && arms[0].guard.is_none()
         {
-            let body = self.desugar_expr(&arms[0].body)?;
-            return self.bind_single_pattern(&core_scrutinee, &arms[0].pattern, body, span);
+            return self.desugar_only_arm(core_scrutinee, &arms[0], span);
         }
 
         // A guard, and no constructor pattern at the top of an arm: the
@@ -1540,6 +1547,10 @@ impl Desugarer {
                 Pattern::Literal(_) | Pattern::Wildcard | Pattern::Var(_)
             ) && a.guard.is_none()
         });
+        if all_literal_or_wildcard && !matches!(arms[0].pattern, Pattern::Literal(_)) {
+            // The first arm takes each value.
+            return self.desugar_match(scrutinee, &arms[..1], span);
+        }
         if all_literal_or_wildcard {
             // Default: the last Wildcard/Var arm, or unit if none.
             let mut default = Expr::new(ExprKind::Lit(Literal::Unit), span);
@@ -1813,6 +1824,44 @@ impl Desugarer {
         })
     }
 
+    /// A `match` with one arm, which has no guard and no constructor
+    /// pattern at the top.
+    fn desugar_only_arm(
+        &self,
+        core_scrutinee: Expr,
+        arm: &MatchArm,
+        span: Span,
+    ) -> Result<Expr, DesugarError> {
+        let always = match &arm.pattern {
+            Pattern::Tuple(elements) => elements.iter().all(Self::is_irrefutable_pair_pattern),
+            pattern => Self::is_irrefutable_pair_pattern(pattern),
+        };
+        if !always {
+            // The core `match` compares the literals, and refuses a
+            // `match` with a missing case.
+            let patterns = vec![arm.pattern.clone()];
+            return self.guarded_match(core_scrutinee, std::iter::once(arm), patterns, span);
+        }
+        let body = self.desugar_expr(&arm.body)?;
+        // `_` and `()` bind nothing, and the scrutinee still runs. (A
+        // variable has nothing to run, and `_` leaves it as it is.)
+        let ty = match arm.pattern {
+            Pattern::Wildcard => Some(None),
+            Pattern::Unit | Pattern::Literal(Literal::Unit) => Some(Some(Ty::Base(BaseTy::Unit))),
+            _ => None,
+        };
+        if let Some(ty) = ty.filter(|_| !matches!(core_scrutinee.kind, ExprKind::Var(_))) {
+            let kind = ExprKind::Let {
+                name: "_".into(),
+                ty,
+                value: Box::new(core_scrutinee),
+                body: Box::new(body),
+            };
+            return Ok(Expr::new(kind, span));
+        }
+        self.bind_single_pattern(&core_scrutinee, &arm.pattern, body, span)
+    }
+
     /// Build the arm body, binding pattern variables to the payload.
     fn build_arm_body_inner(
         &self,
@@ -1995,7 +2044,10 @@ impl Desugarer {
     /// and unit (so it is irrefutable and has a direct core form).
     fn is_irrefutable_pair_pattern(pattern: &Pattern) -> bool {
         match pattern {
-            Pattern::Var(_) | Pattern::Wildcard | Pattern::Unit => true,
+            Pattern::Var(_)
+            | Pattern::Wildcard
+            | Pattern::Unit
+            | Pattern::Literal(Literal::Unit) => true,
             Pattern::Pair(l, r) => {
                 Self::is_irrefutable_pair_pattern(l) && Self::is_irrefutable_pair_pattern(r)
             }

@@ -299,8 +299,7 @@ bounded by `+x+`’s region. Borrows are always read-only.
 === 3.6 Secrets
 
 `+Secret@r+` is the type of a key, a password or a token: bytes that the
-program must erase. The compiler checks these rules, and cannot make code
-for a secret yet, so no program with one runs.
+program must erase. The compiler checks these rules:
 
 * A secret comes only from an `+extern+` function, as its whole result.
 * A program can compare two secrets, `+Secret.eq(&a, &b)+`, and lend one,
@@ -316,6 +315,19 @@ let! k = load_key() in
 let n = sign(&k) in
 (Secret.erase(k); n)
 ----
+
+In wasm:
+
+* A secret has the layout of a `+String+`. The host makes one with
+`+__ephapax_bump_alloc+` and `+__ephapax_string_new+`. It must erase its own
+copy itself.
+* A function with `+Secret+` in the type of a parameter or of its result is not
+exported.
+* `+Secret.eq+` is false at once if the lengths differ. If not, it reads every
+byte, and no branch in the wasm code depends on one. What the wasm engine makes
+of that code is not under the control of the compiler.
+* An erased secret is overwritten with zeros. After a trap, the host must call
+`+__ephapax_wipe+`, as `+ephapax run+` does.
 
 '''''
 

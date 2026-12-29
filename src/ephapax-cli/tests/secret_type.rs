@@ -3,10 +3,8 @@
 //
 //! The rules of the type `Secret` (docs/specs/SECRET-TYPE-PROPOSAL.adoc,
 //! step 1), through `ephapax check`, so with the text that a programmer
-//! sees. No program with a secret can run yet: one that follows the rules
-//! gets the error [`ephapax_wasm::NOT_RUNNABLE_YET`] and no other.
+//! sees. `secret_runs.rs` runs the programs.
 
-use std::path::Path;
 use std::process::Command;
 
 const VAULT: &str = "extern \"vault\" {
@@ -21,21 +19,20 @@ data Keys = End | More(Secret@r, Keys)
 type Key = Secret@r
 ";
 
-/// The output of `ephapax <args>` on a file with the text `src`.
-fn output(args: &[&str], src: &str) -> String {
+/// The errors of `ephapax check` on a file with the text `src`, or
+/// [`FOLLOWS_THE_RULES`].
+fn check(src: &str) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("p.eph");
     std::fs::write(&file, src).expect("write");
-    run(args, &file)
-}
-
-fn run(args: &[&str], file: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_ephapax"))
-        .args(args)
+        .args(["check", "--unstable-core"])
         .arg(file)
         .output()
         .expect("ephapax runs");
-    assert!(!out.status.success(), "{args:?} accepts {file:?}");
+    if out.status.success() {
+        return FOLLOWS_THE_RULES.to_string();
+    }
     [out.stdout, out.stderr]
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .concat()
@@ -48,7 +45,7 @@ fn check_says<D: AsRef<str>>(cases: impl IntoIterator<Item = (D, &'static str)>)
     let mut wrong = String::new();
     for (decls, want) in cases {
         let decls = decls.as_ref();
-        let got = output(&["check"], &format!("{VAULT}{decls}"));
+        let got = check(&format!("{VAULT}{decls}"));
         let follows = got.contains(FOLLOWS_THE_RULES);
         if !got.contains(want) || follows != (want == FOLLOWS_THE_RULES) {
             wrong += &format!("{decls}\nwant: {want}\ngot: {got}\n");
@@ -63,7 +60,8 @@ fn body_says<B: AsRef<str>>(cases: impl IntoIterator<Item = (B, &'static str)>) 
     check_says(cases.into_iter().map(|(b, want)| (main(b.as_ref()), want)));
 }
 
-const FOLLOWS_THE_RULES: &str = ephapax_wasm::NOT_RUNNABLE_YET;
+/// What [`output`] gives for a program with no error.
+const FOLLOWS_THE_RULES: &str = "follows the rules";
 
 #[test]
 fn a_program_that_erases_or_hands_on_each_secret_follows_the_rules() {
@@ -370,36 +368,17 @@ fn the_name_secret_is_taken_and_longer_names_are_not() {
         "fn f<Secret>(x: Secret): I32 = 1",
         "fn f(): I32 = Secret(1)",
     ] {
-        let got = output(&["check"], &format!("{decl}\nfn main(): I32 = 1"));
+        let got = check(&format!("{decl}\nfn main(): I32 = 1"));
         let want = "`Secret` is the name of the built-in type";
         assert!(got.contains(want), "{decl}: {got}");
     }
     // The type error shows that the parser takes these names.
-    let got = output(
-        &["check"],
+    let got = check(
         "data Secretary = Secretary(I32)\ndata Secret_ = SecretKey(I32)
          fn f(s: Secretary): Secretary = s
          fn main(): Bool = SecretKey(match f(Secretary(1)) of | Secretary(n) => n end)",
     );
     assert!(got.contains("Type mismatch"), "{got}");
-}
-
-/// No tool runs or compiles a program with a secret.
-#[test]
-fn a_program_with_a_secret_does_not_run_yet() {
-    let programs = [
-        "fn main(): I32 = region r { let! k = key() in (Secret.erase(k); 1) }",
-        "fn main(): I32 = region r { (drop(key()); 1) }",
-        "fn f(k: Secret@r): Secret@r = k\nfn main(): I32 = 1",
-        "fn main(): I32 = 1",
-    ];
-    for program in programs {
-        let src = format!("{VAULT}{program}");
-        for args in [&["check"][..], &["run"], &["run", "--interp"], &["compile"]] {
-            let got = output(args, &src);
-            assert!(got.contains(FOLLOWS_THE_RULES), "{args:?} {program}: {got}");
-        }
-    }
 }
 
 /// The core parser and the IR have the type and the operations too.
@@ -415,8 +394,7 @@ fn the_core_parser_and_the_ir_keep_a_secret() {
     }
     let back = ephapax_ir::module_from_sexpr(&text).expect("decodes");
     ephapax_typing::type_check_module(&back).expect("follows the rules");
-    let error = ephapax_wasm::compile_module(&back).expect_err("no code yet");
-    assert!(error.0.contains(FOLLOWS_THE_RULES), "{error:?}");
+    ephapax_wasm::compile_module(&back).expect("compiles");
 }
 
 /// A block of the core language, which the surface language does not have:

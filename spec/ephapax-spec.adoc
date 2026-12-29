@@ -307,8 +307,8 @@ for a secret yet, so no program with one runs.
 `+&k+`. It cannot use one as a `+String+`, or a `+String+` as one.
 * A secret, and each value that holds one, needs `+let!+`. Every path must
 erase it (`+Secret.erase(k)+` or `+drop(k)+`) or hand it on.
-* An `+extern+` function can only borrow a secret, and none goes through an
-effect or `+main+`.
+* An `+extern+` function can only borrow a secret. No secret goes through
+`+main+`, and neither a secret nor a borrow of one goes through an effect.
 
 [source,ephapax]
 ----

@@ -338,6 +338,23 @@ fn a_secret_does_not_go_through_an_effect() {
         "fn main(): I32 = region r { handle key() with | return(x) => 1 end }",
         "fn take(k: Secret@r): I32 = (Secret.erase(k); 1)
          fn main(): I32 = region r { let! k = perform get(1) in take(k) }",
+        // A borrow, or a function that gives a secret. The handler could
+        // take each for something else, or something else for it.
+        "fn f(k: &Secret@r): I32 = (perform put(k); 1)
+         fn main(): I32 = 1",
+        "fn main(): I32 = region r { let! k = key() in
+           let n = (handle perform put(&k) with | return(x) => x | put(b, resume) => show(b) end) in
+           (Secret.erase(k); n) }",
+        "fn main(): I32 = region r { (perform put(key); 1) }",
+        "fn main(): I32 = region r { sign(perform get(1)) }",
+        "fn main(): I32 = region r { let! s = text() in
+           let n = (handle perform put(&s) with | return(x) => x | put(b, resume) => sign(b) end) in
+           (drop(s); n) }",
+        "fn f(k: &Secret@r): I32 = handle k with | return(x) => 1 end
+         fn main(): I32 = 1",
+        "fn put<T>(x: T): I32 = let! r = perform put(x) in r
+         fn main(): I32 = region r { let! k = key() in
+           let n = put(&k) in (Secret.erase(k); n) }",
     ];
     check_says(programs.map(|decls| (decls, "A secret cannot go through an effect")));
 }

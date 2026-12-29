@@ -301,8 +301,10 @@ pub enum TypeError {
     )]
     SecretEqOther(Ty),
 
-    /// A secret goes to, or comes from, an effect handler.
-    #[error("A secret cannot go through an effect: nothing checks that the handler erases it. Pass it to a function instead")]
+    /// A secret, or a borrow of one, goes to an effect handler or comes from
+    /// one. Nothing compares the types on the two sides of an effect, so a
+    /// handler could take `&k` for a `&String`.
+    #[error("A secret cannot go through an effect, and neither can a borrow of one: nothing checks what the other side does with it. Pass it to a function instead")]
     SecretInEffect,
 
     /// An `extern` function with a parameter that takes a secret.
@@ -357,6 +359,10 @@ impl TypeError {
         }
     }
 }
+
+/// `(where, type, test, error)`: an error if the test holds for the type,
+/// which can be known only at the end of the body.
+type SecretObligation = (Span, Ty, fn(&Ty) -> bool, TypeError);
 
 /// If the value of a `let` is a name such as `__some`, which the desugarer
 /// gives to the fields of a constructor. The `let` is then the variable of
@@ -1399,9 +1405,8 @@ pub struct TypeChecker {
     /// Next fresh unification variable ID.
     next_unif: u32,
     wildcard_obligations: Vec<(Span, Ty)>,
-    /// `(where, type, error)`: an error if the type owns a secret. The type
-    /// can be known only at the end of the body.
-    secret_obligations: Vec<(Span, Ty, TypeError)>,
+    /// What [`TypeChecker::secrets_kept`] looks at.
+    secret_obligations: Vec<SecretObligation>,
     /// The must-use bindings whose values can be in the value of the
     /// expression being checked, and where, in the order of their uses. Each form
     /// that gives the value a new owner, or ends its life, cuts the list
@@ -2659,14 +2664,26 @@ impl TypeChecker {
     /// An error if `ty` owns a secret, when the types of this body are
     /// known: see [`TypeChecker::secrets_kept`].
     fn no_secret(&mut self, s: Span, ty: &Ty, error: TypeError) {
-        self.secret_obligations.push((s, ty.clone(), error));
+        self.secret_obligations
+            .push((s, ty.clone(), Ty::owns_secret, error));
+    }
+
+    /// An error if `ty`, the type of a value that goes through an effect,
+    /// has a secret anywhere, also in a borrow or a function.
+    fn no_secret_in_effect(&mut self, s: Span, ty: &Ty) {
+        self.secret_obligations.push((
+            s,
+            ty.clone(),
+            Ty::mentions_secret,
+            TypeError::SecretInEffect,
+        ));
     }
 
     /// The end of a body: the first of [`TypeChecker::no_secret`] that does
     /// not hold.
     fn secrets_kept(&mut self) -> Result<(), SpannedTypeError> {
-        for (span, ty, error) in std::mem::take(&mut self.secret_obligations) {
-            if self.resolve(&ty).owns_secret() {
+        for (span, ty, test, error) in std::mem::take(&mut self.secret_obligations) {
+            if test(&self.resolve(&ty)) {
                 return Err(self.at(span, error));
             }
         }
@@ -3615,11 +3632,11 @@ impl TypeChecker {
         // Type check all arguments (consumes linear resources)
         for arg in args {
             let arg_ty = self.check(arg)?;
-            self.no_secret(arg.span, &arg_ty, TypeError::SecretInEffect);
+            self.no_secret_in_effect(arg.span, &arg_ty);
         }
         // Return type determined by handler — use fresh unification variable
         let result = self.fresh_unif();
-        self.no_secret(s, &result, TypeError::SecretInEffect);
+        self.no_secret_in_effect(s, &result);
         Ok(result)
     }
 
@@ -3659,7 +3676,7 @@ impl TypeChecker {
             if clause.op.is_empty() {
                 // Return clause: return(x) => body
                 // x has the body's type
-                self.no_secret(body.span, &body_ty, TypeError::SecretInEffect);
+                self.no_secret_in_effect(body.span, &body_ty);
                 let scoped = clause.params.first().map(|param| {
                     let shadowed =
                         self.ctx
@@ -3684,6 +3701,7 @@ impl TypeChecker {
                 let mut scoped = Vec::with_capacity(clause.params.len());
                 for param in &clause.params {
                     let param_ty = self.fresh_unif();
+                    self.no_secret_in_effect(clause.body.span, &param_ty);
                     let shadowed = self
                         .ctx
                         .bind_scoped(param.clone(), param_ty, BindingForm::Let);

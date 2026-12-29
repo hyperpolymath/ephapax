@@ -319,6 +319,75 @@ fn taking_one_part_does_not_lose_the_promise_on_another() {
     }
 }
 
+/// `fst` and `snd` have rules of their own: `p.0` is another form.
+#[test]
+fn fst_and_snd_do_not_lose_the_promise_on_the_other_part() {
+    for body in [
+        "fst((1, n))",
+        "snd((n, 1))",
+        "snd(fst(((n, 1), 2)))",
+        "let p = (1, n) in fst(p)",
+        "let p = (n, 1) in snd(p)",
+    ] {
+        assert_discarded(&main_with(&format!("let! n = 5 in {body}")), "n");
+    }
+    for body in ["fst((n, 1))", "snd((1, n))", "fst(snd((1, (n, 2))))"] {
+        assert_accepted(&main_with(&format!("let! n = 5 in {body}")));
+        let unused = format!("let! n = 5 in let q = {body} in 0");
+        assert_lost(&main_with(&unused), "q", "n");
+    }
+}
+
+/// The value of a condition is used to pick the branch.
+#[test]
+fn a_promise_in_a_condition_does_not_reach_the_result() {
+    for body in [
+        "let y = if (let! b = true in b) then 1 else 2 in 0",
+        "let! b = true in let y = if b then 1 else 2 in 0",
+    ] {
+        assert_accepted(&main_with(body));
+    }
+    // A promise in a branch does reach it.
+    assert_lost(
+        &main_with("let! n = 5 in let y = if true then n else n in 0"),
+        "y",
+        "n",
+    );
+}
+
+/// Only one arm runs, so a borrow in the value of one is not needed while
+/// another runs.
+#[test]
+fn a_borrow_in_one_arm_does_not_stop_another() {
+    for arms in [
+        "| _ if true => &t | _ => (drop(t); &s)",
+        "| 0 => &t | _ => (drop(t); &s)",
+        "| 0 => &s | 1 => &t | _ => (drop(t); &s)",
+    ] {
+        assert_accepted(&main_with(&format!(
+            "{S} let t = String.new@r(\"yo\") in let b = (match 0 of {arms} end) in let n = 1 in (drop(s); n)"
+        )));
+    }
+}
+
+/// A return clause takes the value of the body over, and its promise. Only
+/// the core syntax has `handle`.
+#[test]
+fn a_return_clause_cannot_lose_the_value() {
+    let check = |body: &str| {
+        let src = format!("fn main(): I32 = {body}\n");
+        type_check_module(&core_module(&src)).map_err(|e| e.error)
+    };
+    let lost = check("let! n = 5 in handle n with | return(x) => 0 end");
+    assert!(
+        matches!(&lost, Err(TypeError::PromiseLost { binding, origin }) if binding == "x" && origin == "n"),
+        "got {lost:?}"
+    );
+    let kept = "let! n = 5 in handle n with | return(x) => x end";
+    assert_eq!(check(kept), Ok(()));
+    assert_eq!(check("handle 5 with | return(x) => 0 end"), Ok(()));
+}
+
 #[test]
 fn taking_a_constructor_apart_does_not_lose_a_promise() {
     let opt = |arms: &str| {

@@ -143,6 +143,21 @@ fn strings_are_joined_and_erased() {
 
 #[test]
 #[ignore = "needs the target wasm32-unknown-unknown; CI runs it"]
+fn joining_erases_both_parts() {
+    on_each_build("both-parts", |rt| {
+        let (left, right) = (rt.string("LEFT"), rt.string("RIGHT"));
+        let joined = rt.call("string_concat", (left, right));
+        assert_eq!(rt.text(joined), "LEFTRIGHT");
+        for part in ["LEFT", "RIGHT"] {
+            assert_eq!(rt.count(part), 1, "only the copy of {part} is left");
+        }
+        // The headers are erased too: a handle of a part has no text.
+        assert_eq!((rt.text(left), rt.text(right)), Default::default());
+    });
+}
+
+#[test]
+#[ignore = "needs the target wasm32-unknown-unknown; CI runs it"]
 fn the_heap_is_apart_from_the_memory_of_rust() {
     on_each_build("heap", |rt| {
         // What Rust has: its stack and its variables.

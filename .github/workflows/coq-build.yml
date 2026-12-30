@@ -44,8 +44,11 @@ on:
 permissions:
   contents: read
 
+# Each push to main gets its own group, so a later push never cancels it. The
+# detect job looks only at its own push: a cancelled run's change would never
+# be checked on main. On a pull request, a new push still replaces the old run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:

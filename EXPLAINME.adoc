@@ -419,6 +419,11 @@ Theory, ungraded; Agda correspondence pending.
 |`+formal/Secret.v+` (`+no_secret_lost+`, `+cannot_make_secret+`), `+formal/experiments/promise/Secret.agda+`
 |A small language: no regions, borrows as values, lists, data, effects or recursion. Erased at most once is not proved. The Rust compiler is tested on examples only. See link:formal/experiments/promise/SECRET.md[the limits]. Theory, ungraded. Cross-prover match made by hand.
 
+|Two finished runs of an accepted program with other secrets agree, unless the host or `+Secret.eq+` gave another answer |checked locally
+|Coq 8.18.0, no-False gate 713/713; Agda 2.6.3, `+--cubical-compatible+` and `+--cubical+` (2026-12-30)
+|`+formal/Noninterference.v+` (`+noninterference+`), `+formal/experiments/promise/Noninterference.agda+`
+|The same small language. Time is not in the model. See link:formal/experiments/promise/SECRET.md[the limits]. Theory, ungraded. Cross-prover match made by hand.
+
 |L1 preservation fails at each modality separately, Affine included |checked locally
 |Coq 8.18.0, all 24 modules; no-False gate 465/465, scanner self-tests 29/29 (2026-12-25)
 |`+formal/regress/AffinePreservationCex.v+`: `+preservation_l1_at_false+`, `+preservation_l1_affine_false+`

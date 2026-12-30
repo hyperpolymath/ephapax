@@ -4,6 +4,16 @@ All notable changes to Ephapax are documented here.
 
 === https://github.com/hyperpolymath/ephapax/compare/v0.8.0...HEAD[Unreleased]
 
+==== Only an answer can tell two secrets apart (2026-12-30)
+
+Step 4 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. No change to the compiler.
+
+* `+formal/Noninterference.v+` and
+`+formal/experiments/promise/Noninterference.agda+` prove, for the model of step
+3: two finished runs of an accepted program with other secrets look the same and
+give the same result, unless the host or `+Secret.eq+` gave another answer. Time
+is not in the model.
+
 ==== Two proofs about `+Secret+` (2026-12-30)
 
 Step 3 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. No change to the compiler.

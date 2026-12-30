@@ -4,10 +4,27 @@ All notable changes to Ephapax are documented here.
 
 === https://github.com/hyperpolymath/ephapax/compare/v0.8.0...HEAD[Unreleased]
 
-==== A merge no longer cancels the checks of the one before (2026-12-30)
+==== `+match+` on literals, pairs and variables (2026-12-30)
 
-* CI: a second push to `+main+` cancelled the Coq and Zig runs of the first, and
-then skipped them if it did not touch those files. Each push now keeps its run.
+Gate: `+src/ephapax-cli/tests/match_arms.rs+`.
+
+* *Breaking, soundness*: `+match f(x) of | 0 => a | 1 => b | _ => c end+` ran
+`+f(x)+` one more time for each literal that did not fit, with each of its
+effects. It now runs one time. A scrutinee that uses up a `+let!+` value was
+refused for the same reason, and is now accepted.
+* *Breaking, soundness*: a `+match+` on a number or a `+Bool+` with no arm for
+some value gave `+()+` for it, or an error about the type `+()+`. That is now a
+missing case. `+| true => a | false => b+` needs no other arm.
+* *Breaking*: the first arm that fits is taken. Before, with two arms for the
+same constructor, or an arm after `+_+`, it could be a later one. An arm after
+one that takes each literal is now checked.
+* *Breaking*: in a `+match+` on a `+data+` type, a literal or a pair stood for
+`+_+`, and a constructor of another type for the one in the same position. Both
+are now errors.
+* A name can take the values that no literal takes (`+| 0 => a | n => n+`), and
+several arms can have pairs (`+| (0, true) => a | (n, _) => n+`).
+* A literal of type I64, F32 or F64 can be inside a pattern. It is compared as
+with `+==+`.
 
 ==== A secret is erased exactly once (2026-12-30)
 

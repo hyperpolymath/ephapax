@@ -220,37 +220,51 @@ fn out_of_range_integer_literal_is_a_parse_error() {
 }
 
 /// A limit of the typed lowering is a load error too: `check` must not
-/// accept a program that `compile` refuses. Not lowered yet: a literal
-/// pattern on a value that is not 32 bits wide. (A lambda with such a
-/// parameter or result was the other limit. It is lowered since rung E9:
-/// see `closures.rs`.)
+/// accept a program that `compile` refuses. The limit: a lambda with a
+/// parameter that is not 32 bits wide, without `--unstable-core`. (A
+/// literal pattern on such a value was another limit. It is lowered now.)
 #[test]
 fn check_rejects_what_typed_codegen_cannot_lower() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    // (payload type, payload)
-    for (ty, value) in [("I64", "5000000000"), ("F64", "1.5")] {
-        std::fs::write(
-            tmp.path().join("wide.eph"),
-            format!(
-                "module wide\n\ndata Opt = None | Some({ty})\n\nfn main(): I32 =\n  \
-                 match Some({value}) of\n  | Some({value}) => 1\n  | Some(n) => 2\n  \
-                 | None => 0\n  end\n"
-            ),
-        )
-        .expect("write program");
+    let run = |body: &str, args: &[&str]| {
+        let text = format!("module wide\n\n{body}\n");
+        std::fs::write(tmp.path().join("wide.eph"), text).expect("write program");
+        Command::new(env!("CARGO_BIN_EXE_ephapax"))
+            .current_dir(tmp.path())
+            .args(args)
+            .output()
+            .expect("spawn ephapax")
+    };
+    for (ty, value, other) in [
+        ("I64", "5000000000", "5000000001"),
+        ("F64", "1.5", "2.5"),
+        ("F32", "1.5f32", "2.5f32"),
+    ] {
+        let lambda = format!("fn main(): I32 =\n  let f = fn(x: {ty}) -> 1\n  f({value})");
         for args in [&["check", "wide.eph"][..], &["compile", "wide.eph"]] {
-            let out = Command::new(env!("CARGO_BIN_EXE_ephapax"))
-                .current_dir(tmp.path())
-                .args(args)
-                .output()
-                .expect("spawn ephapax");
+            let out = run(&lambda, args);
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 !out.status.success()
-                    && stderr.contains("Codegen error")
-                    && stderr.contains("`match` with a pattern that has no lowering"),
-                "a literal pattern on {ty} under {args:?}: exit {:?}, stderr:\n{stderr}",
+                    && stderr.contains("a lambda with an I64, F32 or F64 parameter"),
+                "a lambda on {ty} under {args:?}: exit {:?}, stderr:\n{stderr}",
                 out.status.code()
+            );
+        }
+
+        let literal = format!(
+            "data Opt = None | Some({ty})\n\n\
+             fn f(o: Opt): I32 =\n  match o of\n  | Some({value}) => 1\n  \
+             | Some(n) => 2\n  | None => 3\n  end\n\n\
+             fn main(): I32 = f(Some({value})) * 100 + f(Some({other})) * 10 + f(None)"
+        );
+        for args in [&["run", "wide.eph"][..], &["run", "--interp", "wide.eph"]] {
+            let out = run(&literal, args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "123",
+                "a literal pattern on {ty} under {args:?}, stderr:\n{stderr}"
             );
         }
     }

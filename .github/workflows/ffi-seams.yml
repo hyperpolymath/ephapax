@@ -55,7 +55,8 @@ jobs:
           set -uo pipefail
           run=true
           unchanged() {
-            git diff --quiet "$1" -- idris2/ffi/zig/ .github/workflows/ffi-seams.yml
+            local range="$1"
+            git diff --quiet "$range" -- idris2/ffi/zig/ .github/workflows/ffi-seams.yml
           }
           if [ "$EVENT" = pull_request ]; then
             git fetch --no-tags --depth=200 origin "$BASE" 2>/dev/null \

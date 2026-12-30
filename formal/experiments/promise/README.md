@@ -121,6 +121,10 @@ PROGRAMS=/tmp/programs.txt cargo test -p ephapax-typing --test promise_different
 bash formal/experiments/promise/verdicts.sh < /tmp/programs.txt > /tmp/verdicts.txt && mv /tmp/verdicts.txt formal/experiments/promise/verdicts.txt
 ```
 
+## The type Secret
+
+[SECRET.md](SECRET.md) has the same kind of proof for the type `Secret`.
+
 ## Running it
 
 Run `bash check.sh` here. It checks both Agda profiles on fresh copies. Each

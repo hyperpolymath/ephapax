@@ -23,7 +23,7 @@ a byte. `+drop+` of a value erases each secret in it.
 ==== The type `+Secret+`: its rules (2026-12-29)
 
 Step 1 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. Gate:
-`+src/ephapax-cli/tests/secret_type.rs+`. No mechanised proof covers the rules.
+`+src/ephapax-cli/tests/secret_type.rs+`.
 
 * The type `+Secret@r+`, with `+Secret.eq(&a, &b)+` and `+Secret.erase(k)+`. A
 program cannot read a secret as text, make one or copy one, and must bind it

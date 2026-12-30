@@ -215,7 +215,11 @@ bound type is untypable). Regressions only; v2 rung P5 restates them.
 
 |No silent loss of a `+Secret+`, and a program cannot make one (2026-12-30)
 |link:formal/experiments/promise/SECRET.md[Statements and limits]
-|Theory, ungraded. Secret.agda and Secret.v state the same theorems, matched by hand. Open: erased at most once and not used after; noninterference; regions, borrows as values, lists, data, effects and recursion; agreement of the Rust checker, tested on examples only; a recorded reconciliation of the two provers.
+|Theory, ungraded. Secret.agda and Secret.v state the same theorems, matched by hand. Open: erased at most once and not used after; regions, borrows as values, lists, data, effects and recursion; agreement of the Rust checker, tested on examples only; a recorded reconciliation of the two provers.
+
+|Only an answer of the host or of `+Secret.eq+` can tell two secrets apart (2026-12-30)
+|link:formal/experiments/promise/SECRET.md[Statements and limits]
+|Theory, ungraded. Noninterference.agda and Noninterference.v state the same theorems, matched by hand. Same language and open points as the row above. Also open: time; how much the answers tell; a link between the runs with bytes and the runs of Secret.v.
 
 |Pinned legacy counterexample + L1 positive regression
 |`+formal/Counterexample.v+` |6 Qed in total: three lemmas establish the

@@ -1,13 +1,17 @@
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 <!-- SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell -->
-# No secret is lost silently, and a program cannot make one
+# Three proofs about the type Secret
 
 `Secret` is the type for keys, passwords and tokens. Its rules are in
 [the proposal](../../../docs/specs/SECRET-TYPE-PROPOSAL.adoc). This experiment
-proves two things about a small language with those rules.
+proves three things about a small language with those rules: no secret is lost
+silently, a program cannot make one, and only an answer of the host or of
+`Secret.eq` can tell two secrets apart.
 
 Theory, ungraded. The statements exist twice, in [Secret.agda](Secret.agda)
-(the source) and [Secret.v](../../Secret.v). They were matched by hand using the
+(the source) and [Secret.v](../../Secret.v), and for the third proof in
+[Noninterference.agda](Noninterference.agda) (the source) and
+[Noninterference.v](../../Noninterference.v). They were matched by hand using the
 table below. No machine compares the two. **The Rust compiler is not proved to
 follow this model.** Tests connect them, see below.
 
@@ -47,14 +51,45 @@ The Agda names have `-` for `_`.
 Two controls, `forgotten_loses` and `passed_loses`, run a refused program and
 show that the account does see the loss.
 
+## Only an answer can tell two secrets apart
+
+This proof uses the same language and the same rules, but runs with bytes. In
+such a run a secret and a string are the same kind of buffer, and `len` reads
+the length of any buffer. So only the rules keep a program from reading a
+secret.
+
+A trace lists what can be seen from outside, in order: the host gave a secret,
+the host answered a number, `Secret.eq` answered, something was erased. Take two
+finished runs of one accepted program, where the host may give other bytes.
+
+| Rocq | Agda | Statement |
+| --- | --- | --- |
+| `noninterference` | `noninterference` | Both runs have the same trace and the same plain result, or the first difference between the traces is an answer of the host or of `Secret.eq`. |
+| `same_answers_same_result` | `same-answers-same-result` | With the same trace, the plain result is the same. |
+| `no_answer_no_leak` | `no-answer-no-leak` | If one trace has no answer in it, the other trace and the plain result are the same. |
+| `secret_argument` | `secret-argument` | `noninterference` for a function that gets a secret with any bytes. |
+| `agreement` | `agreement` | The main lemma, for any type. Results are then the same but for the bytes of the secrets in them. |
+
+A plain result has no secret and no function in it.
+
+Two controls. `len_leaks_short` and `len_leaks_long`: the refused program
+`len(key())` has the same trace in two runs and gives different results.
+`two_keys` and `eq_tells`: an accepted program does tell secrets apart, by the
+answer of `Secret.eq`.
+
 ## What is not proved
 
 - **At most once.** The theorems say that a secret is not lost. They do not say
   that it is erased only once, or that it is not used after its erase. The rules
   refuse the examples `twice_refused` and `late_lend_refused`, but there is no
   theorem for all programs.
-- That nothing but the answers of `Secret.eq` and of the host depends on the
-  bytes (noninterference).
+- Time. A trace has no clock, so nothing is said about how long `Secret.eq` or
+  the host takes.
+- How much an answer tells. Many answers of `Secret.eq` can add up.
+- That one run finishes and the other does not. The theorem is about two
+  finished runs. The language has no recursion.
+- That the runs with bytes and the runs that count secrets are the same runs.
+  They share the language and the rules, and no proof connects them.
 - That the bytes in memory are zero after an erase. In the model an erase is a
   record, not a write.
 - Regions, borrows as values (`let b = &k`), lists, `data`, effects, recursion
@@ -87,8 +122,18 @@ see that the proofs depend on the rules. This is not in CI.
 | A secret can be lent after its use | `late_lend_refused`, an example |
 | A secret can be used many times | `twice_refused`, an example |
 
-The last four protect against a second use, not against a loss. So only an
+The last four of these protect against a second use, not against a loss. So only an
 example fails, which is the first gap in the list above.
+
+The same for `Noninterference.v`. Each time `agreement` fails.
+
+| Change |
+| --- |
+| `len` takes a secret |
+| The host gives a secret with the type `String` |
+| The answer of `Secret.eq` is not in the trace |
+| The answer of the host is not in the trace |
+| A different answer of the host does not count as a difference |
 
 ## Running it
 

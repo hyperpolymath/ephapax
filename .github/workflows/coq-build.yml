@@ -29,7 +29,8 @@
 # ruleset requires only the gate. The gate reports:
 #   - SUCCESS immediately if no formal-relevant paths changed.
 #   - SUCCESS if `coq-build` succeeded on a relevant change.
-#   - FAILURE if `coq-build` failed.
+#   - FAILURE if `coq-build` failed, or if `detect-relevant-changes` failed or
+#     gave no answer: then nobody knows whether the proofs had to be checked.
 #
 # Prior-art (same pattern): panic-attack#90.
 
@@ -181,13 +182,18 @@ jobs:
           echo "detect-relevant-changes.outputs.relevant=$RELEVANT"
           echo "detect-relevant-changes.result=$R_DETECT"
           echo "coq-build.result=$R_BUILD"
-          if [[ "$RELEVANT" != "true" ]]; then
+          # First: did detect finish? If not, RELEVANT is empty, and that is
+          # not the same as "no relevant change".
+          if [[ "$R_DETECT" != "success" ]]; then
+            echo "coq-build-gate: detect-relevant-changes did not succeed (got '$R_DETECT') → FAIL"
+            exit 1
+          fi
+          if [[ "$RELEVANT" == "false" ]]; then
             echo "coq-build-gate: SKIP (no formal-relevant paths changed) → PASS"
             exit 0
           fi
-          # If detect itself failed, we never confirmed relevance — fail safe.
-          if [[ "$R_DETECT" != "success" ]]; then
-            echo "coq-build-gate: detect-relevant-changes did not succeed → FAIL"
+          if [[ "$RELEVANT" != "true" ]]; then
+            echo "coq-build-gate: detect-relevant-changes gave no answer (got '$RELEVANT') → FAIL"
             exit 1
           fi
           if [[ "$R_BUILD" != "success" ]]; then

@@ -4,6 +4,11 @@ All notable changes to Ephapax are documented here.
 
 === https://github.com/hyperpolymath/ephapax/compare/v0.8.0...HEAD[Unreleased]
 
+==== A merge no longer cancels the checks of the one before (2026-12-30)
+
+* CI: a second push to `+main+` cancelled the Coq and Zig runs of the first, and
+then skipped them if it did not touch those files. Each push now keeps its run.
+
 ==== A secret is erased exactly once (2026-12-30)
 
 No change to the compiler. `+formal/ExactlyOnce.v+` and

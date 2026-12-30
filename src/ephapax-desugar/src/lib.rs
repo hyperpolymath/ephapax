@@ -129,6 +129,23 @@ pub enum DesugarError {
     #[error("the constructor pattern `{ctor}` inside another pattern is not supported")]
     NestedConstructorPattern { ctor: String },
 
+    /// An arm has a constructor of another data type than the first arm
+    /// with a constructor.
+    #[error("the pattern `{ctor}` is a constructor of `{data}`, and this `match` is on a value of `{expected}`")]
+    ForeignConstructor {
+        ctor: String,
+        data: String,
+        expected: String,
+    },
+
+    /// An arm has a literal or a pair where the other arms have
+    /// constructors.
+    #[error("this `match` is on a value of `{expected}`: an arm needs one of its constructors, a name or `_`, not {found}")]
+    NotAConstructor {
+        found: &'static str,
+        expected: String,
+    },
+
     #[error("qualified access `{qualifier}.{member}`: `{qualifier}` is not an imported module (record field access is not yet supported)")]
     QualifiedAccessUnknownModule { qualifier: String, member: String },
 
@@ -1525,75 +1542,18 @@ impl Desugarer {
             return self.desugar_only_arm(core_scrutinee, &arms[0], span);
         }
 
-        // A guard, and no constructor pattern at the top of an arm: the
-        // core `match` tries the arms in order and honours each guard.
-        let guarded = arms.iter().any(|a| a.guard.is_some());
-        if guarded
-            && !arms
-                .iter()
-                .any(|a| matches!(a.pattern, Pattern::Constructor { .. }))
-        {
+        // No constructor pattern at the top of an arm: literals, pairs,
+        // variables. The core `match` runs the scrutinee once, tries the
+        // arms in order, and refuses a missing case.
+        let Some(first_ctor) = arms.iter().find_map(|arm| match &arm.pattern {
+            Pattern::Constructor { ctor, .. } => Some(ctor),
+            _ => None,
+        }) else {
             let patterns = arms.iter().map(|a| a.pattern.clone()).collect();
             return self.guarded_match(core_scrutinee, arms.iter(), patterns, span);
-        }
-
-        // Match on a literal-typed scrutinee (`match n of | 0 => a | 1 =>
-        // b | _ => c end`). All arms are Literal / Wildcard / Var, no
-        // constructor — desugar to nested `if scrutinee == lit then arm
-        // else next` ending in the wildcard/var branch.
-        let all_literal_or_wildcard = arms.iter().all(|a| {
-            matches!(
-                a.pattern,
-                Pattern::Literal(_) | Pattern::Wildcard | Pattern::Var(_)
-            ) && a.guard.is_none()
-        });
-        if all_literal_or_wildcard && !matches!(arms[0].pattern, Pattern::Literal(_)) {
-            // The first arm takes each value.
-            return self.desugar_match(scrutinee, &arms[..1], span);
-        }
-        if all_literal_or_wildcard {
-            // Default: the last Wildcard/Var arm, or unit if none.
-            let mut default = Expr::new(ExprKind::Lit(Literal::Unit), span);
-            for arm in arms.iter().rev() {
-                if matches!(arm.pattern, Pattern::Wildcard | Pattern::Var(_)) {
-                    default = self.desugar_expr(&arm.body)?;
-                    break;
-                }
-            }
-            // Walk literal arms in reverse, wrapping each in an if.
-            let mut acc = default;
-            for arm in arms.iter().rev() {
-                if let Pattern::Literal(lit) = &arm.pattern {
-                    let arm_body = self.desugar_expr(&arm.body)?;
-                    let cond = Expr::new(
-                        ExprKind::BinOp {
-                            op: ephapax_syntax::BinOp::Eq,
-                            left: Box::new(core_scrutinee.clone()),
-                            right: Box::new(Expr::new(ExprKind::Lit(lit.clone()), span)),
-                        },
-                        span,
-                    );
-                    acc = Expr::new(
-                        ExprKind::If {
-                            cond: Box::new(cond),
-                            then_branch: Box::new(arm_body),
-                            else_branch: Box::new(acc),
-                        },
-                        span,
-                    );
-                }
-            }
-            return Ok(acc);
-        }
+        };
 
         // The data type, from the first constructor pattern.
-        let first_ctor = arms
-            .iter()
-            .find_map(|arm| match &arm.pattern {
-                Pattern::Constructor { ctor, .. } => Some(ctor),
-                _ => None,
-            })
-            .ok_or(DesugarError::EmptyMatch)?;
         let info = self.ctor(first_ctor)?;
         let ctors = self.ctors_of(info)?;
         // A value of a recursive type is unfolded before its sum is read
@@ -1605,13 +1565,34 @@ impl Desugarer {
         };
 
         // The constructor index of each arm; `None` for an arm that takes
-        // every constructor. A literal or a tuple pattern at the top of
-        // a match on a data type is taken as a wildcard.
+        // every constructor. Each other pattern is of another type.
         let mut indexed: Vec<(Option<usize>, &MatchArm)> = Vec::with_capacity(arms.len());
         for arm in arms {
             let index = match &arm.pattern {
-                Pattern::Constructor { ctor, .. } => Some(self.ctor(ctor)?.index),
-                _ => None,
+                Pattern::Constructor { ctor, .. } => {
+                    let other = self.ctor(ctor)?;
+                    if (&other.data_name, &other.home) != (&info.data_name, &info.home) {
+                        return Err(DesugarError::ForeignConstructor {
+                            ctor: ctor.to_string(),
+                            data: other.data_name.to_string(),
+                            expected: info.data_name.to_string(),
+                        });
+                    }
+                    Some(other.index)
+                }
+                Pattern::Wildcard | Pattern::Var(_) => None,
+                Pattern::Literal(_) | Pattern::Unit => {
+                    return Err(DesugarError::NotAConstructor {
+                        found: "a literal",
+                        expected: info.data_name.to_string(),
+                    })
+                }
+                Pattern::Pair(..) | Pattern::Tuple(_) => {
+                    return Err(DesugarError::NotAConstructor {
+                        found: "a pair",
+                        expected: info.data_name.to_string(),
+                    })
+                }
             };
             indexed.push((index, arm));
         }
@@ -1619,29 +1600,21 @@ impl Desugarer {
         // An arm can refuse a value of its constructor: with a guard, or
         // with a literal or a constructor inside its pattern. The arms
         // are then tried in source order.
-        let ordered = guarded || arms.iter().any(|a| Self::can_refuse_payload(&a.pattern));
+        let ordered = arms
+            .iter()
+            .any(|a| a.guard.is_some() || Self::can_refuse_payload(&a.pattern));
 
         // The arms that can take constructor `i`, in the order to try.
         // When an arm can refuse a value: each arm for `i`, in source
-        // order. If not, one arm: the last arm for `i`, or else the last
-        // arm for every constructor.
+        // order. If not, one arm: the first that takes `i`.
         let chains: Vec<Vec<&MatchArm>> = (0..ctors.len())
             .map(|i| {
-                if ordered {
-                    return indexed
-                        .iter()
-                        .filter(|(index, _)| index.is_none_or(|n| n == i))
-                        .map(|(_, arm)| *arm)
-                        .collect();
-                }
-                let last = |want: Option<usize>| {
-                    indexed
-                        .iter()
-                        .rev()
-                        .find(|(index, _)| *index == want)
-                        .map(|(_, arm)| *arm)
-                };
-                last(Some(i)).or_else(|| last(None)).into_iter().collect()
+                indexed
+                    .iter()
+                    .filter(|(index, _)| index.is_none_or(|n| n == i))
+                    .map(|(_, arm)| *arm)
+                    .take(if ordered { usize::MAX } else { 1 })
+                    .collect()
             })
             .collect();
 

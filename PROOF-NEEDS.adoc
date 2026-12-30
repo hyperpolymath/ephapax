@@ -213,6 +213,10 @@ bound type is untypable). Regressions only; v2 rung P5 restates them.
 |link:formal/experiments/promise/README.md[Statements and limits]
 |Theory, ungraded. Promise.agda and Promise.v state the same theorems, matched by hand. Open: regions, borrows, effects, recursion and lists; progress and preservation; completeness of the checker in PromiseCheck.v; the known differences from the Rust checker (src/ephapax-typing/tests/rust-disagreements.txt); a recorded reconciliation of the two provers.
 
+|No silent loss of a `+Secret+`, and a program cannot make one (2026-12-30)
+|link:formal/experiments/promise/SECRET.md[Statements and limits]
+|Theory, ungraded. Secret.agda and Secret.v state the same theorems, matched by hand. Open: erased at most once and not used after; noninterference; regions, borrows as values, lists, data, effects and recursion; agreement of the Rust checker, tested on examples only; a recorded reconciliation of the two provers.
+
 |Pinned legacy counterexample + L1 positive regression
 |`+formal/Counterexample.v+` |6 Qed in total: three lemmas establish the
 legacy counterexample; `+preservation_false+` refutes `+preservation_stmt+`; `+t_loc_l1_R_preserving+` supports the L1 argument;

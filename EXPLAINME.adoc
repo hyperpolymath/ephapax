@@ -417,7 +417,12 @@ Theory, ungraded; Agda correspondence pending.
 |A finished run of an accepted closed program cannot lose a `+Secret+` silently, and a program cannot make one |checked locally
 |Coq 8.18.0, no-False gate 688/688; Agda 2.6.3, `+--cubical-compatible+` and `+--cubical+` (2026-12-30)
 |`+formal/Secret.v+` (`+no_secret_lost+`, `+cannot_make_secret+`), `+formal/experiments/promise/Secret.agda+`
-|A small language: no regions, borrows as values, lists, data, effects or recursion. Erased at most once is not proved. The Rust compiler is tested on examples only. See link:formal/experiments/promise/SECRET.md[the limits]. Theory, ungraded. Cross-prover match made by hand.
+|A small language: no regions, borrows as values, lists, data, effects or recursion. The Rust compiler is tested on examples only. See link:formal/experiments/promise/SECRET.md[the limits]. Theory, ungraded. Cross-prover match made by hand.
+
+|A finished run of an accepted program erases each secret exactly once or gives it as its result, and does not use it after its erase |checked locally
+|Coq 8.18.0, no-False gate 747/747; Agda 2.6.3, `+--cubical-compatible+` and `+--cubical+` (2026-12-30)
+|`+formal/ExactlyOnce.v+` (`+exactly_once+`, `+never_after+`), `+formal/experiments/promise/ExactlyOnce.agda+`
+|The same small language and limits as the row above. Theory, ungraded. Cross-prover match made by hand.
 
 |Two finished runs of an accepted program with other secrets agree, unless the host or `+Secret.eq+` gave another answer |checked locally
 |Coq 8.18.0, no-False gate 713/713; Agda 2.6.3, `+--cubical-compatible+` and `+--cubical+` (2026-12-30)

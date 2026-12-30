@@ -1,15 +1,18 @@
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 <!-- SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell -->
-# Three proofs about the type Secret
+# Four proofs about the type Secret
 
 `Secret` is the type for keys, passwords and tokens. Its rules are in
 [the proposal](../../../docs/specs/SECRET-TYPE-PROPOSAL.adoc). This experiment
-proves three things about a small language with those rules: no secret is lost
-silently, a program cannot make one, and only an answer of the host or of
-`Secret.eq` can tell two secrets apart.
+proves four things about a small language with those rules: no secret is lost
+silently, a program cannot make one, a secret is erased exactly once and not used
+after that, and only an answer of the host or of `Secret.eq` can tell two
+secrets apart.
 
 Theory, ungraded. The statements exist twice, in [Secret.agda](Secret.agda)
-(the source) and [Secret.v](../../Secret.v), and for the third proof in
+(the source) and [Secret.v](../../Secret.v), in
+[ExactlyOnce.agda](ExactlyOnce.agda) (the source) and
+[ExactlyOnce.v](../../ExactlyOnce.v), and in
 [Noninterference.agda](Noninterference.agda) (the source) and
 [Noninterference.v](../../Noninterference.v). They were matched by hand using the
 table below. No machine compares the two. **The Rust compiler is not proved to
@@ -51,6 +54,29 @@ The Agda names have `-` for `_`.
 Two controls, `forgotten_loses` and `passed_loses`, run a refused program and
 show that the account does see the loss.
 
+## Erased exactly once, and not used after
+
+This uses the language, the rules and the runs of `Secret.agda`, unchanged. The
+main lemma counts. For each secret, what was erased, what the result owns and
+what the variables still hold is together what the variables held and what the
+host gave.
+
+A careful run is a run with one more demand: a secret that is erased, lent or
+compared was not erased before.
+
+| Rocq | Agda | Statement |
+| --- | --- | --- |
+| `exactly_once` | `exactly-once` | In a finished run of an accepted closed program, each secret was erased once and is not in the result, or was not erased and is in the result once. Nothing else was erased. |
+| `erased_exactly_once` | `erased-exactly-once` | If the type of the result cannot own a secret, as for `main`, each secret was erased exactly once. |
+| `argument_exactly_once` | `argument-exactly-once` | The same for a function that the host calls with a secret. |
+| `never_after` | `never-after` | Each finished run of an accepted closed program is a careful run. |
+| `careful_is_run` | `careful-is-run` | A careful run is a run. |
+| `balanced` | `balanced` | The main lemma. |
+
+The controls `twice_runs` and `late_runs` run a refused program that erases twice,
+or lends after the erase. `twice_not_careful` and `late_not_careful` show that
+those programs have no careful run.
+
 ## Only an answer can tell two secrets apart
 
 This proof uses the same language and the same rules, but runs with bytes. In
@@ -79,10 +105,6 @@ answer of `Secret.eq`.
 
 ## What is not proved
 
-- **At most once.** The theorems say that a secret is not lost. They do not say
-  that it is erased only once, or that it is not used after its erase. The rules
-  refuse the examples `twice_refused` and `late_lend_refused`, but there is no
-  theorem for all programs.
 - Time. A trace has no clock, so nothing is said about how long `Secret.eq` or
   the host takes.
 - How much an answer tells. Many answers of `Secret.eq` can add up.
@@ -122,8 +144,10 @@ see that the proofs depend on the rules. This is not in CI.
 | A secret can be lent after its use | `late_lend_refused`, an example |
 | A secret can be used many times | `twice_refused`, an example |
 
-The last four of these protect against a second use, not against a loss. So only an
-example fails, which is the first gap in the list above.
+The last four of these protect against a second use, not against a loss. So in
+`Secret.v` only an example fails. In `ExactlyOnce.v` a proof fails for each of
+the changes, but for the one about text, which was not tried there. The last four
+fail in `live_seal`, `balanced`, `run_is_careful` and `balanced`, in that order.
 
 The same for `Noninterference.v`. Each time `agreement` fails.
 

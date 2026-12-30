@@ -28,6 +28,7 @@ PromiseOld.v
 PromiseCheck.v
 Secret.v
 Noninterference.v
+ExactlyOnce.v
 regress/SurveyFamilies.v
 regress/EscapeCex.v
 regress/L2Comp.v

@@ -4,6 +4,31 @@ All notable changes to Ephapax are documented here.
 
 === https://github.com/hyperpolymath/ephapax/compare/v0.8.0...HEAD[Unreleased]
 
+==== A secret is erased exactly once (2026-12-30)
+
+No change to the compiler. `+formal/ExactlyOnce.v+` and
+`+formal/experiments/promise/ExactlyOnce.agda+` prove, for the model of step 3:
+a finished run of an accepted program erases each secret exactly once, or gives
+it as its result, and never erases, lends or compares it after its erase.
+
+==== Only an answer can tell two secrets apart (2026-12-30)
+
+Step 4 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. No change to the compiler.
+
+* `+formal/Noninterference.v+` and
+`+formal/experiments/promise/Noninterference.agda+` prove, for the model of step
+3: two finished runs of an accepted program with other secrets look the same and
+give the same result, unless the host or `+Secret.eq+` gave another answer. Time
+is not in the model.
+
+==== Two proofs about `+Secret+` (2026-12-30)
+
+Step 3 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. No change to the compiler.
+
+* `+formal/Secret.v+` and `+formal/experiments/promise/Secret.agda+` prove, for a
+small model, that an accepted program does not lose a secret silently and cannot
+make one. Not proved: that the compiler follows the model. See `+formal/experiments/promise/SECRET.md+`.
+
 ==== The Coq gate fails when it does not know (2026-12-30)
 
 * CI: `+coq-build-gate+` passed when `+detect-relevant-changes+` failed or gave

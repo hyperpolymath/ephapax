@@ -231,8 +231,8 @@ pub fn first_unsupported(expr: &Expr) -> Option<CodegenError> {
 }
 
 /// [`first_unsupported`], plus the constructs whose lowering depends on a
-/// type: with the checker's table, a `match` on a value that has an I64,
-/// F32 or F64 component (patterns read every component as an i32).
+/// type: with the checker's table, a `match` with a pattern that
+/// [`pattern_not_lowered`] finds.
 pub fn first_unsupported_typed(expr: &Expr, types: &ExprTypes) -> Option<CodegenError> {
     first_unsupported_in(expr, Some(types), true)
 }
@@ -305,9 +305,9 @@ fn first_unsupported_in(
                 unsupported(
                     &format!(
                         "`match` with a pattern that has no lowering at its type: a \
-                         constructor or literal pattern on a value with an I64, F32 or \
-                         F64 component, or a tuple pattern inside a constructor pattern \
-                         (type {ty:?}); use a pair pattern, `fst`, `snd`, `.N` or `case`"
+                         string pattern, a constructor pattern on a value with an I64, \
+                         F32 or F64 component, or a tuple pattern inside a constructor \
+                         pattern (type {ty:?}); use a pair pattern, `fst`, `snd`, `.N` or `case`"
                     ),
                     expr.span,
                 )
@@ -3494,10 +3494,10 @@ impl Codegen {
     /// like `Some(Some(_))` + `Some(None)` + `None`).
     fn compile_match(&mut self, func: &mut Function, scrutinee: &Expr, arms: &[MatchArm]) {
         // A variable, a wildcard, a pair pattern and a tuple pattern are
-        // lowered at the type of the value. A constructor or literal
-        // pattern reads i32 values only; on a value with an I64, F32 or F64
-        // component it never gets here: `first_unsupported_typed` refuses
-        // it (`pattern_not_lowered`).
+        // lowered at the type of the value, and so is a literal pattern. A
+        // constructor pattern reads i32 values only; on a value with an
+        // I64, F32 or F64 component it never gets here:
+        // `first_unsupported_typed` refuses it (`pattern_not_lowered`).
         use wasm_encoder::BlockType;
         let scrut_ty = self.ty_of(scrutinee).cloned();
         let scrut_valtype = self.valtype_of(scrutinee);
@@ -3666,13 +3666,28 @@ impl Codegen {
                     func.instruction(&Instruction::I32Ne);
                     func.instruction(&Instruction::BrIf(fail_depth));
                 }
-                Literal::I64(_) | Literal::F32(_) | Literal::F64(_) | Literal::String(_) => {
-                    // Wider/non-i32 literal patterns not lowered yet —
-                    // typechecker accepts but codegen surfaces this as
-                    // an immediate fail (br to $arm_i_fail). Real
-                    // support is its own follow-up.
-                    func.instruction(&Instruction::I32Const(1));
+                Literal::I64(n) => {
+                    func.instruction(&Instruction::LocalGet(value_local));
+                    func.instruction(&Instruction::I64Const(*n));
+                    func.instruction(&Instruction::I64Ne);
                     func.instruction(&Instruction::BrIf(fail_depth));
+                }
+                // As `==` on floats: NaN has no equal, and -0.0 is 0.0.
+                Literal::F32(x) => {
+                    func.instruction(&Instruction::LocalGet(value_local));
+                    func.instruction(&Instruction::F32Const(*x));
+                    func.instruction(&Instruction::F32Ne);
+                    func.instruction(&Instruction::BrIf(fail_depth));
+                }
+                Literal::F64(x) => {
+                    func.instruction(&Instruction::LocalGet(value_local));
+                    func.instruction(&Instruction::F64Const(*x));
+                    func.instruction(&Instruction::F64Ne);
+                    func.instruction(&Instruction::BrIf(fail_depth));
+                }
+                // `pattern_not_lowered` refuses a string pattern.
+                Literal::String(_) => {
+                    func.instruction(&Instruction::Unreachable);
                 }
             },
             Pattern::Pair(left, right) => {
@@ -4984,12 +4999,18 @@ fn peel_borrows(ty: &Ty) -> &Ty {
 
 /// True when codegen has no correct lowering of `pattern` against a value
 /// of type `ty`. A variable, a wildcard, a pair pattern and a tuple
-/// pattern are lowered at the type of the value. A constructor or literal
-/// pattern reads i32 values. Below a constructor pattern the lowering has
-/// no types, so a tuple pattern there has no lowering.
+/// pattern are lowered at the type of the value, and so is a literal of
+/// that type. A constructor pattern reads i32 values. Below a constructor
+/// pattern the lowering has no types, so a tuple pattern there has no
+/// lowering.
 fn pattern_not_lowered(pattern: &Pattern, ty: &Ty) -> bool {
     match (pattern, peel_borrows(ty)) {
         (Pattern::Wildcard | Pattern::Var(_) | Pattern::Unit, _) => false,
+        // The type checker refuses a string pattern.
+        (Pattern::Literal(Literal::String(_)), _) => true,
+        (Pattern::Literal(Literal::I64(_)), Ty::Base(BaseTy::I64))
+        | (Pattern::Literal(Literal::F32(_)), Ty::Base(BaseTy::F32))
+        | (Pattern::Literal(Literal::F64(_)), Ty::Base(BaseTy::F64)) => false,
         (Pattern::Pair(l, r), Ty::Prod { left, right }) => {
             pattern_not_lowered(l, left) || pattern_not_lowered(r, right)
         }
@@ -5899,7 +5920,8 @@ mod tests {
 
         // A module that is well typed but has a construct with no lowering
         // is an error, not a reason to take the fallback.
-        // fn f(): I32 = match 5000000000 of | 5000000000 => 1 | _ => 0 end
+        // data D = C(I64)
+        // fn f(): I32 = match C(5000000000) of | C(x) => 1 | _ => 0 end
         let arm = |pattern, n| MatchArm {
             pattern,
             guard: None,
@@ -5908,20 +5930,36 @@ mod tests {
         let unsupported = AstModule {
             name: "test".into(),
             imports: vec![],
-            decls: vec![Decl::Fn {
-                name: "f".into(),
-                visibility: Visibility::Private,
-                type_params: vec![],
-                params: vec![],
-                ret_ty: Ty::Base(BaseTy::I32),
-                body: e(ExprKind::Match {
-                    scrutinee: Box::new(e(ExprKind::Lit(Literal::I64(5_000_000_000)))),
-                    arms: vec![
-                        arm(P::Literal(Literal::I64(5_000_000_000)), 1),
-                        arm(P::Wildcard, 0),
-                    ],
-                }),
-            }],
+            decls: vec![
+                Decl::Data {
+                    name: "D".into(),
+                    type_params: vec![],
+                    constructors: vec![ephapax_syntax::ConstructorDef {
+                        name: "C".into(),
+                        fields: vec![Ty::Base(BaseTy::I64)],
+                    }],
+                },
+                Decl::Fn {
+                    name: "f".into(),
+                    visibility: Visibility::Private,
+                    type_params: vec![],
+                    params: vec![],
+                    ret_ty: Ty::Base(BaseTy::I32),
+                    body: e(ExprKind::Match {
+                        scrutinee: Box::new(e(ExprKind::Lit(Literal::I64(5_000_000_000)))),
+                        arms: vec![
+                            arm(
+                                P::Constructor {
+                                    ctor: "C".into(),
+                                    args: vec![P::Var("x".into())],
+                                },
+                                1,
+                            ),
+                            arm(P::Wildcard, 0),
+                        ],
+                    }),
+                },
+            ],
         };
         let err = Codegen::new()
             .compile_module_with_main(&unsupported, &main_body)
@@ -5949,8 +5987,11 @@ mod tests {
             &i32_ty()
         ));
         assert!(!pattern_not_lowered(&ctor(vars(1)), &i32_ty()));
-        // A literal pattern reads an i32.
-        assert!(pattern_not_lowered(&P::Literal(Literal::I64(1)), &i64_ty()));
+        // A literal pattern is typed.
+        assert!(!pattern_not_lowered(
+            &P::Literal(Literal::I64(1)),
+            &i64_ty()
+        ));
     }
 
     #[test]
@@ -6909,9 +6950,8 @@ mod tests {
         validate_wasm(&wasm);
     }
 
-    /// A pair pattern is lowered at the type of each component. A literal
-    /// pattern still reads an i32, so on an I64 value it is refused; it
-    /// is not lowered to an arm that never matches.
+    /// A pair pattern is lowered at the type of each component, and a
+    /// literal pattern at its own type.
     #[test]
     fn match_patterns_on_wide_values() {
         let module = |ret_ty, body| AstModule {
@@ -6959,12 +6999,8 @@ mod tests {
                 arm(P::Wildcard, e(ExprKind::Lit(Literal::I32(0)))),
             ],
         });
-        let err = compile_module(&module(Ty::Base(BaseTy::I32), literal)).expect_err("refused");
-        assert!(
-            err.0.starts_with(UNSUPPORTED_PREFIX) && err.0.contains("`match`"),
-            "{}",
-            err.0
-        );
+        let wasm = compile_module(&module(Ty::Base(BaseTy::I32), literal)).expect("typed literal");
+        validate_wasm(&wasm);
     }
 
     /// Three constructors → br_table over 3 labels, last constructor

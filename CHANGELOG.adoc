@@ -29,6 +29,11 @@ Step 3 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. No change to the compiler.
 small model, that an accepted program does not lose a secret silently and cannot
 make one. Not proved: that the compiler follows the model. See `+formal/experiments/promise/SECRET.md+`.
 
+==== The Coq gate fails when it does not know (2026-12-30)
+
+* CI: `+coq-build-gate+` passed when `+detect-relevant-changes+` failed or gave
+no answer, so a change to the proofs could pass without a check. It now fails.
+
 ==== Programs with a `+Secret+` run (2026-12-29)
 
 Step 2 of `+docs/specs/SECRET-TYPE-PROPOSAL.adoc+`. Gate:

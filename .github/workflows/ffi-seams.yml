@@ -48,16 +48,21 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: |
           # Fail-safe: default to running; only set run=false when a successful
-          # diff shows nothing under idris2/ffi/zig/ changed.
+          # diff shows no change to the Zig files or to this workflow.
+          # Ask git, not `printf "$changed" | grep -q`: under pipefail, grep
+          # closing the pipe early on a long list reads as "no match". Exit 0
+          # means no relevant change; 1 (changed) and any git error run the tests.
           set -uo pipefail
           run=true
+          unchanged() {
+            local range="$1"
+            git diff --quiet "$range" -- idris2/ffi/zig/ .github/workflows/ffi-seams.yml
+          }
           if [ "$EVENT" = pull_request ]; then
             git fetch --no-tags --depth=200 origin "$BASE" 2>/dev/null \
-              && changed=$(git diff --name-only "origin/${BASE}...HEAD" 2>/dev/null) \
-              && { printf '%s\n' "$changed" | grep -qE '^idris2/ffi/zig/' && run=true || run=false; }
+              && unchanged "origin/${BASE}...HEAD" && run=false
           elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
-            changed=$(git diff --name-only "${BEFORE}...${GITHUB_SHA}" 2>/dev/null) \
-              && { printf '%s\n' "$changed" | grep -qE '^idris2/ffi/zig/' && run=true || run=false; }
+            unchanged "${BEFORE}...${GITHUB_SHA}" && run=false
           fi
           printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
           echo "relevant=$run"
@@ -65,7 +70,9 @@ jobs:
   test:
     name: Zig FFI seam tests
     needs: changes
-    if: needs.changes.outputs.run == 'true'
+    # Skip only on a clear "false". GitHub counts a skipped check as passed, so
+    # the tests also run when `changes` failed or gave no answer.
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.run != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

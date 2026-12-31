@@ -4,6 +4,17 @@ All notable changes to Ephapax are documented here.
 
 === https://github.com/hyperpolymath/ephapax/compare/v0.8.0...HEAD[Unreleased]
 
+==== The compiler is compared with the model of `+Secret+` (2026-12-31)
+
+No change to the compiler.
+
+* `+formal/SecretCheck.v+` turns the rules of the model into a program, and
+proves that it accepts exactly the programs that follow them.
+* `+src/ephapax-cli/tests/secret_model.rs+` lists all 8734 small programs of a
+fixed shape, compiles and runs them, and compares with the model. The known
+differences are in `+src/ephapax-cli/tests/secret-differences.txt+`, and
+`+formal/experiments/promise/SECRET.md+` explains them.
+
 ==== `+match+` on literals, pairs and variables (2026-12-30)
 
 Gate: `+src/ephapax-cli/tests/match_arms.rs+`.

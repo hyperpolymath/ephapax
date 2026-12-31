@@ -87,6 +87,9 @@ fn a_program_that_erases_or_hands_on_each_secret_follows_the_rules() {
         "let f = fn(x: I32) -> key() in let! k = f(1) in (Secret.erase(k); 1)",
         // Any `let` can hold a borrow, or what is not secret.
         "let! k = key() in let b = &k in let n = sign(b) in (Secret.erase(k); n)",
+        // A function that borrows it, and is not called after the erase.
+        "let! k = key() in let f = fn(x: I32) -> sign(&k) in
+           let n = f(1) in (Secret.erase(k); n)",
     ];
     body_says(bodies.map(|body| (body, FOLLOWS_THE_RULES)));
     let programs = [
@@ -128,6 +131,15 @@ fn a_secret_is_not_lost() {
         ("let r = { a = key(), b = 1 } in 1", let_bang),
         (
             "let! k = key() in let b = &k in (Secret.erase(k); sign(b))",
+            "dropped or moved away",
+        ),
+        (
+            "let! k = key() in let f = fn(x: I32) -> sign(&k) in (Secret.erase(k); f(1))",
+            "dropped or moved away",
+        ),
+        (
+            "let! k = key() in let f = fn(x: I32) -> sign(&k) in
+               let g = fn(h: I32 -> I32) -> h(1) in (Secret.erase(k); g(f))",
             "dropped or moved away",
         ),
         ("sign(&key())", "lends a secret that has no name"),

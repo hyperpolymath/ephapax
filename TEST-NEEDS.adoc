@@ -22,11 +22,14 @@ performance, correctness, 10 tests)
 * Differential test: `+src/ephapax-typing/tests/promise_differential.rs+`
 (the Rust checker against formal verdicts on 5701 programs; known differences
 are listed and must match exactly)
+* Differential test: `+src/ephapax-cli/tests/secret_model.rs+` (the whole
+compiler, and the wasm it makes, against the model of `+Secret+` on 8734
+programs; known differences are listed and must match exactly)
 * Benchmarks: `+src/ephapax-parser/benches/parse_bench.rs+`,
 `+src/ephapax-vram-cache/benches/cache_bench.rs+`
-* Total: *747 tests* (`+cargo test --workspace --all-targets+`);
+* Total: *750 tests* (`+cargo test --workspace --all-targets+`);
 pass/fail enforced by `+rust-ci.yml+`
-* Documented all-target tests: 747
+* Documented all-target tests: 750
 
 === CRG Testing Taxonomy — Status
 

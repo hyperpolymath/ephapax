@@ -5,9 +5,20 @@
 # line, and prints "<verdict> <program>". Needs the compiled .vo files.
 #   verdicts.sh < programs.txt > verdicts.txt
 #   verdicts.sh --check          recomputes the committed verdicts.txt
+# With "secret" as the last argument: formal/SecretCheck.v, secret-verdicts.txt.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 formal=$(cd "$here/../.." && pwd)
+model=PromiseCheck
+file=$here/verdicts.txt
+say=verdict
+words='Typed|Loses|Refused'
+if [[ "${*: -1}" = secret ]]; then
+  model=SecretCheck
+  file=$here/secret-verdicts.txt
+  say='(fun e => show (verdict e))'
+  words='"[^"]*"'
+fi
 
 ask() {
   local work status=0 part
@@ -19,17 +30,18 @@ ask() {
   printf '%s\n' "$work"/part* | xargs -P "$(nproc)" -I{} bash -c '
     set -euo pipefail
     v="$1/$(basename "$2" | tr -d .)_v.v"
-    { echo "From Ephapax Require Import PromiseCheck."
-      echo "Require Import Coq.Lists.List. Import ListNotations."
+    { echo "From Ephapax Require Import $4."
+      echo "Require Import Coq.Lists.List Coq.Strings.String. Import ListNotations."
+      echo "Open Scope string_scope. Open Scope list_scope."
       echo "Set Printing Depth 1000000. Set Printing Width 20."
       echo "Definition programs : list atm := ["
       sed "\$!s/\$/;/" "$2"
       echo "]."
-      echo "Eval vm_compute in map verdict programs."; } > "$v"
+      echo "Eval vm_compute in map $5 programs."; } > "$v"
     coqc -q -R "$3" Ephapax "$v" > "$2.out"
-    grep -oE "Typed|Loses|Refused" "$2.out" > "$2.verdicts"
+    grep -oE "$6" "$2.out" | tr -d "\"" > "$2.verdicts"
     [[ "$(wc -l < "$2.verdicts")" -eq "$(wc -l < "$2")" ]]
-  ' _ "$work" {} "$formal" || status=1
+  ' _ "$work" {} "$formal" "$model" "$say" "$words" || status=1
   if [[ "$status" -eq 0 ]]; then
     for part in "$work"/part????; do paste -d ' ' "$part.verdicts" "$part"; done
   else
@@ -42,10 +54,10 @@ ask() {
 if [[ "${1:-}" = --check ]]; then
   now=$(mktemp)
   trap 'rm -f "$now"' EXIT
-  cut -d ' ' -f 2- "$here/verdicts.txt" | ask > "$now"
+  cut -d ' ' -f 2- "$file" | ask > "$now"
   [[ -s "$now" ]]
-  diff "$here/verdicts.txt" "$now"
-  echo "verdicts.txt matches PromiseCheck.v ($(wc -l < "$now") programs)"
+  diff "$file" "$now"
+  echo "$(basename "$file") matches $model.v ($(wc -l < "$now") programs)"
 else
   ask
 fi

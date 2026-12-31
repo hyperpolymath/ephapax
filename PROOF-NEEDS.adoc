@@ -215,7 +215,7 @@ bound type is untypable). Regressions only; v2 rung P5 restates them.
 
 |No silent loss of a `+Secret+`, and a program cannot make one (2026-12-30)
 |link:formal/experiments/promise/SECRET.md[Statements and limits]
-|Theory, ungraded. Secret.agda and Secret.v state the same theorems, matched by hand. Open: regions, borrows as values, lists, data, effects and recursion; agreement of the Rust checker, tested on examples only; a recorded reconciliation of the two provers.
+|Theory, ungraded. Secret.agda and Secret.v state the same theorems, matched by hand. Open: regions, borrows as values, lists, data, effects and recursion; agreement of the compiler, tested on each of 8734 small programs (src/ephapax-cli/tests/secret_model.rs) with the exact checker of SecretCheck.v (Rocq only), not proved; a recorded reconciliation of the two provers.
 
 |A secret is erased exactly once, and not used after that (2026-12-30)
 |link:formal/experiments/promise/SECRET.md[Statements and limits]

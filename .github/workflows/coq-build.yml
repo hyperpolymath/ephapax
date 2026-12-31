@@ -154,6 +154,10 @@ jobs:
         working-directory: formal/experiments/promise
         run: bash verdicts.sh --check
 
+      - name: Recompute the Secret verdicts that the compiler test uses
+        working-directory: formal/experiments/promise
+        run: bash verdicts.sh --check secret
+
       - name: No-False gate (D0/D0b, owner-ratified 2026-11-05)
         working-directory: formal
         # Comment-aware token scan, kernel-bypass scan, a Print Assumptions
